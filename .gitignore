@@ -1,0 +1,23 @@
+# Сборки Rust (билды проекта)
+/target/
+**/target/
+Cargo.lock
+
+# Сгенерированные тестовые образы дисков (создаются командой mkimage)
+*.img
+*.vhd
+
+# Логи
+*.log
+
+# IDE / редакторы
+.vs/
+.vscode/
+.idea/
+*.swp
+*.suo
+
+# Служебные файлы ОС
+Thumbs.db
+Desktop.ini
+.DS_Store
