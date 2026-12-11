@@ -1,0 +1,164 @@
+//! Этап 3 (acceptance): парсинг записей каталогов и построение VFS.
+//!
+//! На тестовом образе с вложенными папками и удаленными файлами движок
+//! строит полное дерево, видит удалённые записи и корректно помечает
+//! перезаписанные кластеры.
+
+use exfat_core::device::ImageFileDevice;
+use exfat_core::testimg::Layout;
+use exfat_core::vfs::{RecoveryStatus, VirtualFileSystem, LOST_FILES_DIR};
+use exfat_core::volume::Volume;
+
+fn build_fs(name: &str) -> (String, VirtualFileSystem) {
+    let layout = Layout::default();
+    let img = layout.build();
+    let path = {
+        let mut p = std::env::temp_dir();
+        p.push(format!("exfat_stage3_{}_{}", std::process::id(), name));
+        p
+    };
+    std::fs::write(&path, &img).expect("запись образа");
+
+    let mut device = ImageFileDevice::open(&path).expect("открытие образа");
+    let mut volume = Volume::open(&mut device).expect("открытие тома");
+    let fs = VirtualFileSystem::build(&mut volume, &mut device).expect("построение VFS");
+    (path.display().to_string(), fs)
+}
+
+#[test]
+fn builds_full_tree_with_nested_folders() {
+    let (path, fs) = build_fs("tree.img");
+
+    // Корень содержит: hello.txt, docs, deleted.docx, gone.txt, partial.bin, $LostFiles.
+    let root_names: Vec<&str> = fs.children_of(fs.root).map(|n| n.name.as_str()).collect();
+    for expected in ["hello.txt", "docs", "deleted.docx", "gone.txt", "partial.bin"] {
+        assert!(
+            root_names.contains(&expected),
+            "в корне нет '{expected}': {root_names:?}"
+        );
+    }
+
+    // Подкаталог docs содержит report.txt.
+    let docs = fs
+        .children_of(fs.root)
+        .find(|n| n.name == "docs")
+        .expect("каталог docs должен существовать");
+    assert!(docs.is_directory);
+    let docs_index = docs.index;
+    let inner: Vec<&str> = fs.children_of(docs_index).map(|n| n.name.as_str()).collect();
+    assert_eq!(inner, vec!["report.txt"], "в docs должен быть report.txt");
+    assert_eq!(fs.parent_of(docs_index), Some(fs.root));
+
+    // Пути строятся корректно.
+    let report = fs
+        .children_of(docs_index)
+        .find(|n| n.name == "report.txt")
+        .unwrap();
+    assert_eq!(fs.path_of(report.index), "/docs/report.txt");
+    assert_eq!(fs.parent_of(report.index), Some(docs_index));
+
+    // У корня родителя нет; у несуществующего узла — тоже.
+    assert!(fs.parent_of(fs.root).is_none());
+    assert!(fs.parent_of(usize::MAX).is_none());
+
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn marks_deleted_files() {
+    let (path, fs) = build_fs("deleted.img");
+
+    let deleted: Vec<&str> = fs
+        .all_files()
+        .filter(|n| n.deleted)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(deleted.contains(&"deleted.docx"), "нет deleted.docx: {deleted:?}");
+    assert!(deleted.contains(&"gone.txt"), "нет gone.txt: {deleted:?}");
+    assert!(deleted.contains(&"partial.bin"), "нет partial.bin: {deleted:?}");
+
+    // Активные файлы не помечены удалёнными.
+    let active: Vec<&str> = fs
+        .all_files()
+        .filter(|n| !n.deleted)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(active.contains(&"hello.txt"));
+    assert!(active.contains(&"report.txt"));
+
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn estimates_recovery_status_from_bitmap() {
+    let (path, fs) = build_fs("status.img");
+
+    let status_of = |name: &str| {
+        fs.all_files()
+            .find(|n| n.name == name)
+            .unwrap_or_else(|| panic!("файл {name} не найден"))
+            .status
+    };
+
+    // Активный файл — целый.
+    assert_eq!(status_of("hello.txt"), RecoveryStatus::Intact);
+    // Удалённый, кластер свободен в bitmap — данные не тронуты.
+    assert_eq!(status_of("deleted.docx"), RecoveryStatus::Intact);
+    // Удалённый, кластер 9 занят чужими данными — перезаписан.
+    assert_eq!(status_of("gone.txt"), RecoveryStatus::Overwritten);
+    // Удалённый, цепочка 10→11: кластер 10 занят, 11 свободен — частично.
+    assert_eq!(status_of("partial.bin"), RecoveryStatus::PartiallyOverwritten);
+
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn finds_orphaned_chains_in_lost_files() {
+    let (path, fs) = build_fs("lost.img");
+
+    let lost_index = fs
+        .lost_files
+        .expect("виртуальная папка $LostFiles должна существовать");
+    assert_eq!(fs.nodes[lost_index].name, LOST_FILES_DIR);
+
+    let lost: Vec<&str> = fs.children_of(lost_index).map(|n| n.name.as_str()).collect();
+    assert!(!lost.is_empty(), "ожидалась хотя бы одна потерянная цепочка");
+
+    // Потерянная цепочка не перезаписана (кластер 12 свободен).
+    let first = fs.children_of(lost_index).next().unwrap();
+    assert_eq!(first.status, RecoveryStatus::Intact);
+    assert_eq!(first.first_cluster, 12);
+
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn no_panics_on_garbage_directory() {
+    // Образ с полностью затёртым корневым каталогом.
+    let layout = Layout::default();
+    let mut img = layout.build();
+    if let Some(offset) = layout.cluster_offset(layout.root_cluster) {
+        let offset = offset as usize;
+        // Мусор вместо записей каталога.
+        for (i, byte) in img[offset..offset + 4096].iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(41) | 0x01;
+        }
+    }
+    let path = {
+        let mut p = std::env::temp_dir();
+        p.push(format!("exfat_stage3_garbage_{}.img", std::process::id()));
+        p
+    };
+    std::fs::write(&path, &img).expect("запись образа");
+
+    let mut device = ImageFileDevice::open(&path).expect("открытие");
+    let result = Volume::open(&mut device).and_then(|mut volume| {
+        VirtualFileSystem::build(&mut volume, &mut device)});
+    // Допустим и успех (мусор проигнорирован), и аккуратная ошибка — но не паника.
+    match result {
+        Ok(fs) => assert!(!fs.nodes.is_empty()),
+        Err(e) => println!("ошибка обработки мусорного каталога: {e}"),
+    }
+
+    std::fs::remove_file(&path).ok();
+}

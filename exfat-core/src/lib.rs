@@ -12,7 +12,9 @@
 
 pub mod boot;
 pub mod bitmap;
+pub mod carve;
 pub mod device;
+pub mod dir_entry;
 pub mod error;
 pub mod fat;
 pub mod mbr;
@@ -21,6 +23,7 @@ pub mod testimg;
 pub mod upcase;
 pub mod util;
 pub mod volume;
+pub mod vfs;
 
 pub use device::{BlockDevice, ImageFileDevice, WindowsVolumeDevice};
 pub use error::{IoError, IoResult, ParseError, RecoveryError};
