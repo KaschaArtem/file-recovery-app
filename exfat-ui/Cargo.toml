@@ -1,0 +1,24 @@
+[package]
+name = "exfat-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GUI for the exFAT recovery tool (eframe/egui)"
+
+[dependencies]
+exfat-core = { path = "../exfat-core" }
+eframe = "0.29"
+# HWND окна eframe — владелец нативного диалога выбора файла.
+raw-window-handle = "0.6"
+# Нативные диалоги: `GetOpenFileNameW` (comdlg32) — выбор образа,
+# `SHBrowseForFolderW` (shell32) — выбор папки сохранения (+ COM).
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+
+[build-dependencies]
+winres = "0.1"
