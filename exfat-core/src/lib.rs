@@ -18,6 +18,7 @@ pub mod dir_entry;
 pub mod error;
 pub mod fat;
 pub mod mbr;
+pub mod recovery;
 pub mod scan;
 pub mod testimg;
 pub mod upcase;
