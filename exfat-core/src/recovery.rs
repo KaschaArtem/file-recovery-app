@@ -15,7 +15,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::device::BlockDevice;
+use crate::device::{volume_disk_numbers, BlockDevice};
 use crate::dir_entry::FileNode;
 use crate::error::{IoError, IoResult};
 use crate::vfs::VirtualFileSystem;
@@ -151,32 +151,110 @@ fn drive_letter(path: &Path) -> Option<char> {
     None
 }
 
-/// Защита: путь назначения не должен находиться на сканируемом томе.
-///
-/// `source_path` — путь устройства/образа (`\\.\C:`, `\\.\PhysicalDrive0`
-/// или файл образа). Для томов сверяется буква диска; для образов — каталог.
-pub fn target_on_source_volume(target: &Path, source_path: &str) -> bool {
-    // Физические диски: сверять буквы бессмысленно — считаем безопасным.
-    if source_path.starts_with("\\\\.\\PhysicalDrive") {
-        return false;
-    }
+/// Разобранный путь сканируемого источника.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScanSource {
+    /// Физический диск `\\.\PhysicalDriveN`.
+    PhysicalDrive(u32),
+    /// Логический том `\\.\X:`.
+    Volume(char),
+    /// Файл-образ диска (или иной путь): сравнение идёт по каталогу.
+    Path(String),
+}
 
-    // Логический том `\\.\X:` → сравниваем букву диска.
-    if let Some(rest) = source_path.strip_prefix("\\\\.\\") {
-        if rest.len() == 2 && rest.ends_with(':') {
-            if let Some(src_letter) = rest.chars().next() {
-                // Канонизируем, чтобы цель вроде `\\?\C:\Out` тоже сработала;
-                // если канонизация не удалась — сравниваем как есть.
-                let target_canon = target.canonicalize().unwrap_or_else(|_| target.to_path_buf());
-                if let Some(tgt_letter) = drive_letter(&target_canon) {
-                    return tgt_letter.eq_ignore_ascii_case(&src_letter);
-                }
+/// Разобрать путь источника в [`ScanSource`].
+fn parse_scan_source(source_path: &str) -> ScanSource {
+    if let Some(number) = crate::scan::physical_drive_number(source_path) {
+        return ScanSource::PhysicalDrive(number);
+    }
+    if let Some(rest) = source_path.strip_prefix(r"\\.\") {
+        let mut chars = rest.chars();
+        if let (Some(letter), Some(':'), None) = (chars.next(), chars.next(), chars.next()) {
+            if letter.is_ascii_alphabetic() {
+                return ScanSource::Volume(letter);
             }
         }
     }
+    ScanSource::Path(source_path.to_string())
+}
 
-    // Образ диска: цель не должна лежать в том же каталоге, что и образ
-    // (консервативная эвристика для тестов/отладки).
+/// Чистая логика сравнения цели со сканируемым **устройством**.
+///
+/// Не обращается ни к файловой системе, ни к IOCTL — тестируется без
+/// реальных дисков.
+///
+/// * `target_drive` — буква диска, на котором лежит цель
+///   (`None` — определить не удалось);
+/// * `source` — разобранный путь источника;
+/// * `target_disks` — номера физических дисков тома цели (пусто — запрос
+///   `volume_disk_numbers` не удался или том к дискам не привязан).
+///
+/// Во всех неопределённых случаях возвращается отказ (`true`): цель на
+/// сканируемом диске, неопределимый диск цели, недоступный IOCTL.
+fn target_conflicts(target_drive: Option<char>, source: &ScanSource, target_disks: &[u32]) -> bool {
+    match source {
+        ScanSource::PhysicalDrive(number) => match target_drive {
+            // Диск цели определить не удалось — отказ.
+            None => true,
+            // Том цели не привязан к физическим дискам (IOCTL запрещён или
+            // том не поддерживает экстенты) — исключить совпадение нельзя →
+            // отказ.
+            Some(_) if target_disks.is_empty() => true,
+            Some(_) => target_disks.contains(number),
+        },
+        ScanSource::Volume(letter) => match target_drive {
+            None => true,
+            Some(drive) => drive.eq_ignore_ascii_case(letter),
+        },
+        // Файл-образ: сравнение по каталогу выполняется вызывающим кодом
+        // (требуется канонизация обоих путей).
+        ScanSource::Path(_) => false,
+    }
+}
+
+/// Привести путь к абсолютному: относительные пути отсчитываются от
+/// текущего каталога.
+fn absolute_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(path),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// Канонизация цели, которая ещё не существует: канонизируется ближайший
+/// существующий родитель, к нему дописываются оставшиеся компоненты.
+///
+/// Без этого цель вида `D:\Out` (папка создастся позже) не получила бы
+/// букву диска, и защита от записи на источник срабатывала бы не всегда.
+fn canonicalize_target(target: &Path) -> PathBuf {
+    let abs = absolute_path(target);
+    let mut remaining: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.as_path();
+    loop {
+        if let Ok(canon) = cur.canonicalize() {
+            let mut out = canon;
+            for part in remaining.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                remaining.push(name.to_os_string());
+                cur = parent;
+            }
+            // Дошли до корня (или UNC-шары) — возвращаем абсолютный путь как есть.
+            _ => return abs,
+        }
+    }
+}
+
+/// Цель лежит в том же каталоге, что и файл-образ источника
+/// (консервативная эвристика для тестов/отладки).
+fn same_directory_as_image(target: &Path, source_path: &str) -> bool {
     if let Ok(source_canon) = Path::new(source_path).canonicalize() {
         if let (Some(src_parent), Some(tgt_parent)) = (
             source_canon.parent().and_then(|p| p.canonicalize().ok()),
@@ -186,6 +264,34 @@ pub fn target_on_source_volume(target: &Path, source_path: &str) -> bool {
         }
     }
     false
+}
+
+/// Защита: путь назначения не должен находиться на сканируемом томе.
+///
+/// `source_path` — путь устройства/образа (`\\.\C:`, `\\.\PhysicalDrive0`
+/// или файл образа).
+///
+/// * Для логического тома сверяется буква диска цели.
+/// * Для физического диска цель отклоняется, если её том размещён на этом
+///   диске (номера берутся из `volume_disk_numbers`); если диск цели
+///   определить не удалось — тоже отказ.
+/// * Для образа сверяется каталог (эвристика).
+pub fn target_on_source_volume(target: &Path, source_path: &str) -> bool {
+    let source = parse_scan_source(source_path);
+    match source {
+        ScanSource::Path(image) => same_directory_as_image(target, &image),
+        ref device => {
+            // Относительные пути → абсолютные, несуществующая цель →
+            // канонизация ближайшего существующего родителя.
+            let resolved = canonicalize_target(target);
+            let drive = drive_letter(&resolved);
+            let target_disks: Vec<u32> = match drive {
+                Some(letter) => volume_disk_numbers(&format!(r"\\.\{letter}:")),
+                None => Vec::new(),
+            };
+            target_conflicts(drive, device, &target_disks)
+        }
+    }
 }
 
 /// Движок восстановления одного файла.
@@ -614,6 +720,115 @@ mod tests {
         // Цель на D: при сканировании C: — безопасно.
         let other = Path::new("D:\\Recovery");
         assert!(!target_on_source_volume(other, "\\\\.\\C:"));
+    }
+
+    /// Регрессия: раньше для `\\.\PhysicalDriveN` проверка **всегда**
+    /// возвращала `false` — цель на сканируемом физическом диске не
+    /// отклонялась, и восстановление могло затереть источник.
+    #[test]
+    fn rejects_target_on_scanned_physical_drive() {
+        // Сканируем диск, на котором лежит цель C:\Recovery: либо IOCTL
+        // подтвердил привязку C: к этому диску, либо IOCTL недоступен —
+        // в обоих случаях диск цели не удалось исключить → отказ.
+        let disks = volume_disk_numbers(r"\\.\C:");
+        let scanned = disks.first().copied().unwrap_or(0);
+        assert!(target_on_source_volume(
+            Path::new("C:\\Recovery"),
+            &format!(r"\\.\PhysicalDrive{scanned}")
+        ));
+    }
+
+    /// Цель на другом физическом диске разрешается (если IOCTL доступен).
+    #[test]
+    fn allows_target_on_another_physical_drive() {
+        let disks = volume_disk_numbers(r"\\.\C:");
+        if disks.is_empty() {
+            // IOCTL запрещён без прав администратора: диск цели определить
+            // не удалось → отказ по правилам безопасности. Кейс «разрешено»
+            // покрыт чистой функцией `target_conflicts` ниже.
+            return;
+        }
+        let other = (0..1024u32)
+            .find(|n| !disks.contains(n))
+            .expect("хотя бы один номер вне привязок C:");
+        assert!(!target_on_source_volume(
+            Path::new("C:\\Recovery"),
+            &format!(r"\\.\PhysicalDrive{other}")
+        ));
+    }
+
+    /// Чистая логика сравнения: тестируется без реальных дисков и IOCTL.
+    #[test]
+    fn pure_check_decides_by_disk_numbers() {
+        let source = ScanSource::PhysicalDrive(2);
+        // Цель на сканируемом диске — отказ.
+        assert!(target_conflicts(Some('E'), &source, &[2]));
+        assert!(target_conflicts(Some('E'), &source, &[0, 2, 5]));
+        // Цель на другом диске — разрешено.
+        assert!(!target_conflicts(Some('E'), &source, &[0, 1]));
+        // Диск цели определить не удалось — отказ.
+        assert!(target_conflicts(None, &source, &[]));
+        assert!(target_conflicts(None, &source, &[1]));
+        // Том цели не привязан к физическим дискам — отказ.
+        assert!(target_conflicts(Some('E'), &source, &[]));
+    }
+
+    /// Чистая логика для логических томов: сравнение букв дисков.
+    #[test]
+    fn pure_check_compares_volume_letters() {
+        assert!(target_conflicts(
+            Some('C'),
+            &ScanSource::Volume('C'),
+            &[]
+        ));
+        assert!(target_conflicts(
+            Some('c'),
+            &ScanSource::Volume('C'),
+            &[]
+        ));
+        assert!(!target_conflicts(
+            Some('D'),
+            &ScanSource::Volume('C'),
+            &[]
+        ));
+        assert!(target_conflicts(None, &ScanSource::Volume('C'), &[]));
+    }
+
+    /// Разбор пути источника.
+    #[test]
+    fn parses_scan_sources() {
+        assert_eq!(
+            parse_scan_source(r"\\.\PhysicalDrive0"),
+            ScanSource::PhysicalDrive(0)
+        );
+        assert_eq!(
+            parse_scan_source(r"\\.\PhysicalDrive12"),
+            ScanSource::PhysicalDrive(12)
+        );
+        assert_eq!(parse_scan_source(r"\\.\C:"), ScanSource::Volume('C'));
+        assert_eq!(
+            parse_scan_source(r"\\.\e:"),
+            ScanSource::Volume('e')
+        );
+        assert_eq!(
+            parse_scan_source(r"C:\dump\demo.img"),
+            ScanSource::Path(r"C:\dump\demo.img".to_string())
+        );
+        assert_eq!(parse_scan_source("PhysicalDrive3"), ScanSource::Path("PhysicalDrive3".into()));
+    }
+
+    /// Несуществующая цель: канонизируется ближайший существующий родитель,
+    /// относительные пути приводятся к абсолютным — буква диска определяется
+    /// даже до создания целевой папки.
+    #[test]
+    fn resolves_drive_of_missing_and_relative_targets() {
+        let missing = canonicalize_target(Path::new(r"C:\definitely\missing\out_dir"));
+        assert_eq!(drive_letter(&missing), Some('C'));
+
+        let cwd = std::env::current_dir().expect("cwd");
+        let rel = canonicalize_target(Path::new("some_missing_subdir_xyz"));
+        assert!(rel.is_absolute(), "относительный путь должен стать абсолютным");
+        assert_eq!(drive_letter(&rel), drive_letter(&cwd));
     }
 
     #[test]

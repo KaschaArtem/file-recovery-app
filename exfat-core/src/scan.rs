@@ -194,7 +194,7 @@ pub fn scan_system() -> Vec<DetectedDevice> {
 }
 
 /// Номер физического диска из пути `\\.\PhysicalDriveN`.
-fn physical_drive_number(path: &str) -> Option<u32> {
+pub(crate) fn physical_drive_number(path: &str) -> Option<u32> {
     path.strip_prefix(r"\\.\PhysicalDrive")?.parse().ok()
 }
 
