@@ -45,44 +45,20 @@ impl Volume {
         let mut sector0 = vec![0u8; sector_size as usize];
         device.read_exact_at(0, &mut sector0)?;
 
-        // Кандидаты: superfloppy (VBR в секторе 0) и разделы таблицы MBR.
-        let vbr_at_zero = BootSector::parse(&sector0).is_ok();
-        let candidates = crate::mbr::volume_candidates(&sector0, vbr_at_zero);
+        // Кандидаты: сектор 0 — всегда, даже обнулённый (P0-6), и разделы MBR.
+        let candidates = crate::mbr::volume_candidates(&sector0);
 
         let mut any_parsed = false;
         let mut last_error: Option<ParseError> = None;
 
         for base in candidates {
-            // VBR кандидата: для base = 0 — уже прочитанный первый сектор.
-            let vbr: Vec<u8> = if base == 0 {
-                sector0.clone()
-            } else {
-                let mut buf = vec![0u8; sector_size as usize];
-                match device.read_at(base.saturating_mul(sector_size), &mut buf) {
-                    Ok(read) if read >= boot::VBR_MIN_SIZE => buf,
-                    _ => continue, // за пределами носителя — не кандидат
-                }
-            };
-            let mut boot_sector = match BootSector::parse(&vbr) {
-                Ok(b) => b,
-                Err(e) => {
+            match find_boot(device, base) {
+                BootSearch::Found(boot, source) => return Self::open_parsed(device, boot, source),
+                BootSearch::ChecksumFailed => any_parsed = true,
+                BootSearch::NotParsed(e) => {
                     last_error.get_or_insert(e);
-                    continue;
                 }
-            };
-            boot_sector.base_sector = base;
-            any_parsed = true;
-
-            // Основной Region, затем фоллбэк на Backup (сектора base+12..base+24).
-            let source = if boot::verify_boot_checksum(device, base).unwrap_or(false) {
-                BootSource::Main
-            } else if boot::verify_boot_checksum(device, base + 12).unwrap_or(false) {
-                BootSource::Backup
-            } else {
-                continue; // оба Region повреждены — пробуем следующего кандидата
-            };
-
-            return Self::open_parsed(device, boot_sector, source);
+            }
         }
 
         // Ни один кандидат не оказался валидным томом exFAT.
@@ -139,6 +115,96 @@ impl Volume {
     /// Смещение кластера в байтах.
     pub fn cluster_offset(&self, cluster: u32) -> Option<u64> {
         self.boot.cluster_offset(cluster)
+    }
+}
+
+/// Размеры сектора, которые пробуются при поиске VBR (P0-6): заявленный
+/// устройством (не меньше [`boot::VBR_MIN_SIZE`] — его значение может быть
+/// неверным), затем стандартные 512 и 4096.
+fn sector_sizes_to_try(device: &dyn BlockDevice) -> Vec<u64> {
+    let mut sizes = vec![device.sector_size().max(boot::VBR_MIN_SIZE as u32) as u64];
+    for size in [512u64, 4096u64] {
+        if !sizes.contains(&size) {
+            sizes.push(size);
+        }
+    }
+    sizes
+}
+
+/// Прочитать VBR из сектора `sector` при размере сектора `sector_size`.
+///
+/// `None` — чтение не удалось или прочитано меньше [`boot::VBR_MIN_SIZE`].
+fn read_vbr(device: &mut dyn BlockDevice, sector: u64, sector_size: u64) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; sector_size as usize];
+    match device.read_at(sector.saturating_mul(sector_size), &mut buf) {
+        Ok(read) if read >= boot::VBR_MIN_SIZE => Some(buf),
+        _ => None,
+    }
+}
+
+/// Результат поиска VBR кандидата (см. [`find_boot`]).
+#[derive(Debug)]
+pub(crate) enum BootSearch {
+    /// VBR разобрался и прошёл проверку контрольной суммы Boot Region.
+    Found(BootSector, BootSource),
+    /// Хотя бы один VBR разобрался, но ни один Region не прошёл проверку.
+    ChecksumFailed,
+    /// Ни один VBR не разобрался (содержит первую ошибку парсинга).
+    NotParsed(ParseError),
+}
+
+/// Найти валидный VBR тома, начиная с сектора `base` (P0-6).
+///
+/// Один и тот же алгоритм используют [`Volume::open`] и [`crate::scan::probe`]:
+/// для каждого пробуемого размера сектора (512 и 4096, см.
+/// [`sector_sizes_to_try`]) сначала парсится основной VBR и проверяется
+/// сумма Main Boot Region, затем — VBR из сектора `base + 12` (Backup Boot
+/// Region). Геометрия возвращается из того VBR, который прошёл проверку: при
+/// [`BootSource::Backup`] — из backup, а не из основного; `base_sector`
+/// всегда равен `base` (началу тома, а не Backup Region).
+pub(crate) fn find_boot(device: &mut dyn BlockDevice, base: u64) -> BootSearch {
+    let mut any_parsed = false;
+    let mut last_error: Option<ParseError> = None;
+
+    for sector_size in sector_sizes_to_try(device) {
+        // Основной Boot Region (секторы base..base+11).
+        if let Some(vbr) = read_vbr(device, base, sector_size) {
+            match BootSector::parse(&vbr) {
+                Ok(mut boot) => {
+                    any_parsed = true;
+                    if boot::verify_boot_checksum(device, base, sector_size).unwrap_or(false) {
+                        boot.base_sector = base;
+                        return BootSearch::Found(boot, BootSource::Main);
+                    }
+                }
+                Err(e) => {
+                    last_error.get_or_insert(e);
+                }
+            }
+        }
+
+        // Фоллбэк на Backup Boot Region: читается и парсится собственный VBR
+        // сектора base + 12 — его геометрия и становится геометрией тома.
+        if let Some(vbr) = read_vbr(device, base + 12, sector_size) {
+            match BootSector::parse(&vbr) {
+                Ok(mut boot) => {
+                    any_parsed = true;
+                    if boot::verify_boot_checksum(device, base + 12, sector_size).unwrap_or(false) {
+                        boot.base_sector = base;
+                        return BootSearch::Found(boot, BootSource::Backup);
+                    }
+                }
+                Err(e) => {
+                    last_error.get_or_insert(e);
+                }
+            }
+        }
+    }
+
+    if any_parsed {
+        BootSearch::ChecksumFailed
+    } else {
+        BootSearch::NotParsed(last_error.unwrap_or(ParseError::BadSignature))
     }
 }
 

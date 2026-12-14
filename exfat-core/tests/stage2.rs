@@ -60,8 +60,11 @@ fn parses_geometry_and_cluster_offsets() {
     // Регионы лежат внутри раздела: base = LBA раздела.
     let base = layout.partition_lba as u64;
     let mut device = ImageFileDevice::open(&path).expect("открытие");
-    assert!(boot::verify_boot_checksum(&mut device, base).expect("проверка main"));
-    assert!(boot::verify_boot_checksum(&mut device, base + 12).expect("проверка backup"));
+    let sector_size = testimg::SECTOR_SIZE as u64;
+    assert!(boot::verify_boot_checksum(&mut device, base, sector_size).expect("проверка main"));
+    assert!(
+        boot::verify_boot_checksum(&mut device, base + 12, sector_size).expect("проверка backup")
+    );
     assert_eq!(
         volume.boot.base_sector, base,
         "том должен быть открыт по LBA раздела"
@@ -223,11 +226,14 @@ fn probe_detects_superfloppy_image() {
 
 #[test]
 fn probe_reports_non_exfat_when_vbr_destroyed() {
-    // Раздел на месте, но VBR затёрт — это не exFAT.
+    // Раздел на месте, но оба VBR (Main и Backup) затёрты — это не exFAT.
+    // Раньше достаточно было затереть основной VBR; с фоллбэком на Backup
+    // (P0-6) чужой файловой системе нельзя оставлять валидный exFAT-Backup.
     let layout = Layout::default();
     let mut img = layout.build();
     let base = layout.partition_lba as usize * testimg::SECTOR_SIZE;
     img[base + 0x03..base + 0x0B].copy_from_slice(b"FAT32   ");
+    img[base + 12 * 512 + 0x03..base + 12 * 512 + 0x0B].copy_from_slice(b"FAT32   ");
 
     let path = temp_image("probe_fat.img", &img);
     let candidate = exfat_core::scan::DeviceCandidate {
@@ -244,4 +250,161 @@ fn probe_reports_non_exfat_when_vbr_destroyed() {
 fn fat_entry_mask_and_eoc_constant() {
     // Спецификация: EOC = 0x0FFFFFF8..0x0FFFFFFF (28-битные значения FAT).
     assert_eq!(FAT_EOC, 0x0FFF_FFF8);
+}
+
+/// P0-6: обнулённый основной VBR не мешает открыть том из Backup Region.
+#[test]
+fn zeroed_main_vbr_opens_from_backup() {
+    let layout = Layout::default();
+    let mut img = layout.build();
+    let base = layout.partition_lba as usize * testimg::SECTOR_SIZE;
+    // Обнуляем весь Main Boot Region раздела (сектора 0..12).
+    img[base..base + 12 * testimg::SECTOR_SIZE].fill(0);
+
+    let (path, volume) = open_volume("zeroed_main.img", &img);
+    assert_eq!(
+        volume.boot_source,
+        BootSource::Backup,
+        "том должен открыться из Backup Boot Region"
+    );
+    assert_eq!(volume.boot.volume_serial_number, layout.volume_serial);
+    assert_eq!(volume.boot.cluster_count, layout.cluster_count);
+    assert_eq!(volume.volume_label.as_deref(), Some("TESTVOL"));
+
+    std::fs::remove_file(&path).ok();
+}
+
+/// P0-6: сектор 0 остаётся кандидатом, даже обнулённый — суперфлоппи
+/// с повреждённым основным Region открывается из Backup.
+#[test]
+fn zeroed_sector_zero_opens_superfloppy_from_backup() {
+    let layout = Layout {
+        partition_lba: 0,
+        ..Layout::default()
+    };
+    let mut img = layout.build();
+    // Основной Region суперфлоппи-тома — секторы 0..12.
+    img[..12 * testimg::SECTOR_SIZE].fill(0);
+
+    let (path, volume) = open_volume("zeroed_super.img", &img);
+    assert_eq!(volume.boot_source, BootSource::Backup);
+    assert_eq!(volume.boot.base_sector, 0, "superfloppy: том в секторе 0");
+    assert_eq!(volume.boot.volume_serial_number, layout.volume_serial);
+
+    std::fs::remove_file(&path).ok();
+}
+
+/// P0-6: если основной VBR не парсится, читается VBR из сектора base + 12.
+#[test]
+fn destroyed_main_signature_opens_from_backup() {
+    let layout = Layout::default();
+    let mut img = layout.build();
+    let base = layout.partition_lba as usize * testimg::SECTOR_SIZE;
+    // Сигнатура основного VBR уничтожена — парсинг падает.
+    img[base + 0x03..base + 0x0B].copy_from_slice(b"FAT32   ");
+
+    let (path, volume) = open_volume("nosig_main.img", &img);
+    assert_eq!(volume.boot_source, BootSource::Backup);
+    assert_eq!(volume.boot.volume_serial_number, layout.volume_serial);
+
+    std::fs::remove_file(&path).ok();
+}
+
+/// P0-6: при `BootSource::Backup` геометрия берётся из Backup VBR,
+/// а не из повреждённого основного.
+#[test]
+fn geometry_comes_from_backup_region() {
+    let layout = Layout::default();
+    let mut img = layout.build();
+    let base = layout.partition_lba as usize * testimg::SECTOR_SIZE;
+    // Основной VBR парсится, но его геометрия отличается от Backup;
+    // изменение байта ломает и контрольную сумму основного Region.
+    img[base + 0x64..base + 0x68].copy_from_slice(&0xAAAA_BBBBu32.to_le_bytes());
+
+    let (path, volume) = open_volume("geom_backup.img", &img);
+    assert_eq!(volume.boot_source, BootSource::Backup);
+    assert_ne!(
+        volume.boot.volume_serial_number,
+        0xAAAA_BBBB,
+        "серийный номер не должен браться из основного VBR"
+    );
+    assert_eq!(
+        volume.boot.volume_serial_number,
+        layout.volume_serial,
+        "геометрия должна браться из Backup Region"
+    );
+
+    std::fs::remove_file(&path).ok();
+}
+
+/// Устройство, заявляющее неверный размер сектора.
+struct WrongSectorSize {
+    inner: ImageFileDevice,
+    reported: u32,
+}
+
+impl exfat_core::device::BlockDevice for WrongSectorSize {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> exfat_core::error::IoResult<usize> {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.reported
+    }
+
+    fn total_size(&self) -> u64 {
+        self.inner.total_size()
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+}
+
+/// P0-6: пробуются размеры сектора 512 и 4096 — ложный размер сектора,
+/// заявленный устройством, не мешает открыть том.
+#[test]
+fn opens_when_device_reports_wrong_sector_size() {
+    let layout = Layout::default();
+    let img = layout.build();
+    let path = temp_image("wrong_sector.img", &img);
+    let inner = ImageFileDevice::open(&path).expect("открытие образа");
+    let mut device = WrongSectorSize {
+        inner,
+        reported: 4096,
+    };
+
+    let volume = Volume::open(&mut device)
+        .expect("том должен открыться, несмотря на ложный размер сектора");
+    assert_eq!(volume.boot_source, BootSource::Main);
+    assert_eq!(
+        volume.sector_size, 512,
+        "размер сектора — из VBR, а не из устройства"
+    );
+
+    std::fs::remove_file(&path).ok();
+}
+
+/// P0-6: `probe` использует ту же логику — том с повреждённым основным
+/// VBR распознаётся по Backup Region.
+#[test]
+fn probe_detects_backup_when_main_vbr_destroyed() {
+    let layout = Layout::default();
+    let mut img = layout.build();
+    let base = layout.partition_lba as usize * testimg::SECTOR_SIZE;
+    img[base + 0x03..base + 0x0B].copy_from_slice(b"FAT32   ");
+
+    let path = temp_image("probe_backup.img", &img);
+    let candidate = exfat_core::scan::DeviceCandidate {
+        path: path.clone(),
+        kind: exfat_core::scan::DeviceKind::Image,
+    };
+    let detected = exfat_core::scan::detect(&candidate).expect("сканирование образа");
+    assert!(
+        detected.is_exfat,
+        "том с повреждённым основным VBR должен распознаваться по Backup"
+    );
+    assert_eq!(detected.serial_number, layout.volume_serial);
+
+    std::fs::remove_file(&path).ok();
 }

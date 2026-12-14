@@ -40,14 +40,16 @@ pub fn boot_checksum(region: &[u8]) -> u32 {
 /// Для Region на секторах 0..11 вызывается с `base_sector = 0`, для Backup
 /// (12..23) — с `base_sector = 12`.
 ///
-/// Сумма считается по 11 секторам Region (с учётом реального размера сектора
-/// устройства), а 12-й сектор Region хранит её, повторённую на весь сектор —
-/// сверяются все 32-битные слова.
+/// Сумма считается по 11 секторам Region размера `sector_size` — размер
+/// передаётся явно (P0-6: при открытии пробуются 512 и 4096, заявленный
+/// устройством размер может быть неверным), а 12-й сектор Region хранит её,
+/// повторённую на весь сектор — сверяются все 32-битные слова.
 pub fn verify_boot_checksum(
     device: &mut dyn crate::device::BlockDevice,
     base_sector: u64,
+    sector_size: u64,
 ) -> crate::error::IoResult<bool> {
-    let sector_size = device.sector_size().max(VBR_MIN_SIZE as u32) as u64;
+    let sector_size = sector_size.max(VBR_MIN_SIZE as u64);
     let mut region = Vec::with_capacity(BOOT_REGION_SECTORS * sector_size as usize);
     let mut buf = vec![0u8; sector_size as usize];
     for i in 0..BOOT_REGION_SECTORS {

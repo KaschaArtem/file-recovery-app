@@ -63,15 +63,14 @@ pub fn parse(sector: &[u8]) -> Option<Vec<PartitionEntry>> {
     Some(out)
 }
 
-/// Кандидаты на расположение VBR: superfloppy (сектор 0) и разделы MBR.
+/// Кандидаты на расположение VBR: сектор 0 и разделы MBR.
 ///
-/// Сначала возвращается сектор 0 (если он похож на VBR), затем разделы —
-/// с типами exFAT вперёд. Дубликаты отбрасываются.
-pub fn volume_candidates(sector0: &[u8], vbr_at_zero: bool) -> Vec<u64> {
-    let mut bases: Vec<u64> = Vec::new();
-    if vbr_at_zero {
-        bases.push(0);
-    }
+/// Сектор 0 возвращается всегда и первым — даже если он обнулён или
+/// повреждён (P0-6): на superfloppy-томе основной Region может быть
+/// уничтожен, а валидный VBR остаётся в Backup Region (сектора 12–23).
+/// Затем идут разделы — с типами exFAT вперёд. Дубликаты отбрасываются.
+pub fn volume_candidates(sector0: &[u8]) -> Vec<u64> {
+    let mut bases: Vec<u64> = vec![0];
     if let Some(entries) = parse(sector0) {
         let mut ordered: Vec<u64> = entries
             .iter()
@@ -152,14 +151,26 @@ mod tests {
         mbr[510] = 0x55;
         mbr[511] = 0xAA;
 
-        let bases = volume_candidates(&mbr, false);
-        assert_eq!(bases, vec![2048, 63], "exFAT-раздел должен опрашиваться первым");
+        let bases = volume_candidates(&mbr);
+        assert_eq!(
+            bases,
+            vec![0, 2048, 63],
+            "сектор 0 — первый, за ним exFAT-раздел"
+        );
     }
 
     #[test]
     fn superfloppy_vbr_comes_first() {
-        let bases = volume_candidates(&sample_mbr(), true);
+        let bases = volume_candidates(&sample_mbr());
         assert_eq!(bases[0], 0, "VBR на секторе 0 — первый кандидат");
         assert!(bases.contains(&2048));
+    }
+
+    /// P0-6: обнулённый сектор 0 остаётся кандидатом — том может
+    /// открываться из Backup Region (сектора 12–23).
+    #[test]
+    fn zeroed_sector_zero_is_still_a_candidate() {
+        assert_eq!(volume_candidates(&[0u8; 512]), vec![0]);
+        assert_eq!(volume_candidates(&[]), vec![0]);
     }
 }

@@ -6,9 +6,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::boot::{self, BootSector};
+use crate::boot;
 use crate::device::{volume_disk_numbers, BlockDevice, ImageFileDevice, WindowsVolumeDevice};
 use crate::error::IoResult;
+use crate::volume::{find_boot, BootSearch};
 
 /// Тип носителя.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,7 +108,10 @@ pub fn open_image(path: &str) -> IoResult<Box<dyn BlockDevice>> {
 /// Прочитать сектор 0 и определить, является ли носитель exFAT.
 ///
 /// Поддерживает и «superfloppy» (VBR в секторе 0), и диск с таблицей разделов
-/// MBR — тогда VBR ищется в первом секторе каждого раздела.
+/// MBR — тогда VBR ищется в первом секторе каждого раздела. Поиск VBR — та же
+/// логика, что у [`crate::volume::Volume::open`] (P0-6): кандидат — сектор 0
+/// (даже обнулённый) и разделы MBR, для каждого пробуются размеры сектора
+/// 512 и 4096, основной Region, затем Backup (`base + 12`).
 pub fn probe(
     device: &mut Box<dyn BlockDevice>,
     path: String,
@@ -131,21 +135,10 @@ pub fn probe(
         return Ok(detected);
     }
 
-    // Кандидаты: superfloppy (VBR в секторе 0) и разделы из MBR.
-    let vbr_at_zero = BootSector::parse(&sector0).is_ok();
-    for base in crate::mbr::volume_candidates(&sector0, vbr_at_zero) {
-        let vbr: Vec<u8> = if base == 0 {
-            sector0.clone()
-        } else {
-            let mut buf = vec![0u8; sector_size as usize];
-            match device.read_at(base.saturating_mul(sector_size as u64), &mut buf) {
-                Ok(n) if n >= boot::VBR_MIN_SIZE => buf,
-                _ => continue,
-            }
-        };
-        let boot_sector = match BootSector::parse(&vbr) {
-            Ok(b) => b,
-            Err(_) => continue,
+    for base in crate::mbr::volume_candidates(&sector0) {
+        let boot_sector = match find_boot(device.as_mut(), base) {
+            BootSearch::Found(boot, _) => boot,
+            _ => continue,
         };
 
         detected.total_size = if boot_sector.volume_length > 0 {
