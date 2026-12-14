@@ -5,7 +5,7 @@
 
 use exfat_core::boot;
 use exfat_core::device::ImageFileDevice;
-use exfat_core::fat::FAT_EOC;
+use exfat_core::fat::{FAT_BAD, FAT_EOC};
 use exfat_core::testimg::{self, Layout};
 use exfat_core::volume::{BootSource, Volume};
 use exfat_core::RecoveryError;
@@ -247,9 +247,11 @@ fn probe_reports_non_exfat_when_vbr_destroyed() {
 }
 
 #[test]
-fn fat_entry_mask_and_eoc_constant() {
-    // Спецификация: EOC = 0x0FFFFFF8..0x0FFFFFFF (28-битные значения FAT).
-    assert_eq!(FAT_EOC, 0x0FFF_FFF8);
+fn fat_eoc_and_bad_constants() {
+    // Спецификация exFAT: FAT-запись — 32 бита; EOC = 0xFFFFFFFF,
+    // bad cluster = 0xFFFFFFF7, цепочку обрывают значения от 0xFFFFFFF7.
+    assert_eq!(FAT_EOC, 0xFFFF_FFFF);
+    assert_eq!(FAT_BAD, 0xFFFF_FFF7);
 }
 
 /// P0-6: обнулённый основной VBR не мешает открыть том из Backup Region.
