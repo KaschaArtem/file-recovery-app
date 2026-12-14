@@ -14,9 +14,10 @@ use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::device::{volume_disk_numbers, BlockDevice};
-use crate::dir_entry::FileNode;
+use crate::dir_entry::{sanitize_file_name, FileNode};
 use crate::error::{IoError, IoResult};
 use crate::vfs::VirtualFileSystem;
 use crate::volume::Volume;
@@ -405,15 +406,36 @@ impl<'a> RecoveryEngine<'a> {
             }
         };
 
-        // Уникальное имя в целевом каталоге.
+        // Уникальное имя в целевом каталоге (санитизировано, не существует).
         let target_name = unique_name(target_dir, &node.name, used_names);
         let target_file = target_dir.join(&target_name);
 
-        let expected = node.data_length;
-        let (written, damaged, failure) =
-            self.copy_clusters(&clusters, expected, &target_file);
+        // Открываем через `create_new`: существующий файл никогда не
+        // перезаписывается, даже если он появился после проверки имён.
+        // При отказе просто возвращаем ошибку — чужой файл не трогаем.
+        let file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target_file)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                return FileResult {
+                    source_path: source_path_str,
+                    target_name,
+                    bytes_written: 0,
+                    bytes_expected: node.data_length,
+                    damaged: false,
+                    failure: Some(RecoveryFailure::TargetWrite(e.to_string())),
+                };
+            }
+        };
 
-        // Пустой результат при полном отказе — удаляем файл-заглушку.
+        let expected = node.data_length;
+        let (written, damaged, failure) = self.copy_clusters(&clusters, expected, file);
+
+        // Пустой результат при полном отказе — удаляем файл-заглушку
+        // (файл создан нами через `create_new` выше).
         if written == 0 && failure.is_some() {
             let _ = fs::remove_file(&target_file);
             return FileResult {
@@ -436,27 +458,25 @@ impl<'a> RecoveryEngine<'a> {
         }
     }
 
-    /// Последовательное копирование кластеров в файл с посекторным откатом.
+    /// Последовательное копирование кластеров в открытый файл с посекторным
+    /// откатом.
     ///
     /// При ошибке чтения блока сектора читаются поштучно; сбойные сектора
     /// записываются нулями, файл помечается повреждённым, чтение продолжается.
+    ///
+    /// `file` должен быть открыт на запись вызывающим кодом (см.
+    /// `create_new` в [`Self::recover_node`]).
     ///
     /// Возвращает `(байт_записано, повреждён, причина_отказа)`.
     fn copy_clusters(
         &mut self,
         clusters: &[u32],
         expected: u64,
-        target: &Path,
+        file: fs::File,
     ) -> (u64, bool, Option<RecoveryFailure>) {
         let cluster_size = self.volume.cluster_size as usize;
         let sector_size = self.volume.sector_size.max(512) as usize;
 
-        let file = match fs::File::create(target) {
-            Ok(f) => f,
-            Err(e) => {
-                return (0, false, Some(RecoveryFailure::TargetWrite(e.to_string())));
-            }
-        };
         let mut writer = std::io::BufWriter::new(file);
 
         let mut written: u64 = 0;
@@ -614,19 +634,56 @@ impl<'a> RecoveryEngine<'a> {
 }
 
 /// Уникальное имя файла в целевой директории (без перезаписи).
+///
+/// Имя сначала санитизируется ([`crate::dir_entry::sanitize_file_name`]),
+/// затем, если оно занято, к нему добавляется счётчик `name (1).ext`.
+/// После исчерпания счётчика берётся имя с уникальным токеном
+/// (pid + атомарный счётчик) — существующий путь не возвращается никогда;
+/// окончательную гарантию даёт открытие файла через `create_new`.
 fn unique_name(dir: &Path, name: &str, used: &mut HashSet<String>) -> String {
-    let mut candidate = name.to_string();
-    if used.contains(&candidate.to_lowercase()) || dir.join(&candidate).exists() {
-        let (stem, ext) = split_name(name);
-        for i in 1..10_000 {
-            candidate = format!("{stem} ({i}){ext}");
-            if !used.contains(&candidate.to_lowercase()) && !dir.join(&candidate).exists() {
+    let sanitized = sanitize_file_name(name);
+    let (stem, ext) = split_name(&sanitized);
+
+    let mut candidate = sanitized;
+    if name_taken(dir, &candidate, used) {
+        let mut free = None;
+        for i in 1..UNIQUE_COUNTER_LIMIT {
+            let attempt = format!("{stem} ({i}){ext}");
+            if !name_taken(dir, &attempt, used) {
+                free = Some(attempt);
                 break;
             }
         }
+        candidate = free.unwrap_or_else(|| token_name(dir, &stem, &ext, used));
     }
     used.insert(candidate.to_lowercase());
     candidate
+}
+
+/// Обычный счётчик дубликатов исчерпывается — дальше только токен.
+const UNIQUE_COUNTER_LIMIT: u32 = 10_000;
+
+/// Имя после исчерпания счётчика: `stem (pid_n)ext`.
+///
+/// Каждый кандидат проверяется по `used` и по диску; каталог содержит
+/// конечное число файлов, а кандидаты различны, поэтому цикл завершается.
+fn token_name(dir: &Path, stem: &str, ext: &str, used: &HashSet<String>) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let mut n = NEXT.load(Ordering::Relaxed);
+    loop {
+        let candidate = format!("{stem} ({pid}_{n}){ext}");
+        n = n.wrapping_add(1);
+        if !name_taken(dir, &candidate, used) {
+            NEXT.store(n, Ordering::Relaxed);
+            return candidate;
+        }
+    }
+}
+
+/// Имя занято в наборе `used` либо уже существует в `dir`.
+fn name_taken(dir: &Path, candidate: &str, used: &HashSet<String>) -> bool {
+    used.contains(&candidate.to_lowercase()) || dir.join(candidate).exists()
 }
 
 fn split_name(name: &str) -> (String, String) {
@@ -693,6 +750,7 @@ pub fn batch_recover_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::ImageFileDevice;
 
     #[test]
     fn unique_names_avoid_collisions() {
@@ -815,6 +873,169 @@ mod tests {
             ScanSource::Path(r"C:\dump\demo.img".to_string())
         );
         assert_eq!(parse_scan_source("PhysicalDrive3"), ScanSource::Path("PhysicalDrive3".into()));
+    }
+
+    /// Хостойные имена санитизируются перед `join`: выхода за пределы
+    /// целевой папки и создания имён с запрещёнными символами быть не должно.
+    #[test]
+    fn unique_name_sanitizes_hostile_names() {
+        let dir = std::env::temp_dir();
+        for (hostile, safe) in [
+            (r"..\..\x", ".._.._x"),
+            (r"C:\x", "C__x"),
+            ("a:b", "a_b"),
+            ("CON.txt", "_CON.txt"),
+            ("<no name>", "_no name_"),
+            ("name. ", "name"),
+            ("name...", "name"),
+            ("bad|char", "bad_char"),
+            ("bell\u{7}", "bell_"),
+        ] {
+            let mut used = HashSet::new();
+            assert_eq!(
+                unique_name(&dir, hostile, &mut used),
+                safe,
+                "имя {hostile:?} должно стать {safe:?}"
+            );
+        }
+        // `.`, `..`, пустое имя и имя из одних пробелов → `_`.
+        for name in ["", ".", "..", "   "] {
+            let mut used = HashSet::new();
+            assert_eq!(unique_name(&dir, name, &mut used), "_", "имя {name:?}");
+        }
+    }
+
+    /// После исчерпания счётчика `unique_name` не возвращает существующий
+    /// путь (раньше возвращался последний занятый кандидат).
+    #[test]
+    fn unique_name_never_returns_taken_path_after_counter_exhaustion() {
+        let dir = std::env::temp_dir();
+        let mut taken: HashSet<String> = (1..10_000u32).map(|i| format!("file ({i}).txt")).collect();
+        taken.insert("file.txt".to_string());
+        let mut used = taken.clone();
+
+        let name = unique_name(&dir, "file.txt", &mut used);
+
+        assert_ne!(name, "file.txt");
+        assert!(
+            !taken.contains(&name.to_lowercase()),
+            "занятый путь не должен возвращаться: {name}"
+        );
+        assert!(!dir.join(&name).exists(), "путь не должен существовать: {name}");
+    }
+
+    /// Целевой файл открывается через `create_new`: существующий файл никогда
+    /// не перезаписывается, даже если он появился после проверки имён.
+    #[test]
+    fn recovery_never_overwrites_existing_file() {
+        let (base, img_path, mut device, mut volume, out) = recovery_fixture("no_overwrite");
+        fs::create_dir_all(&out).expect("out");
+        fs::write(out.join("file.txt"), b"SENTINEL").expect("сентинел");
+
+        let node = file_node_named("file.txt");
+        let mut used = HashSet::new();
+        let result = RecoveryEngine::new(&mut device, &mut volume).recover_node(
+            &node,
+            &img_path.display().to_string(),
+            "/file.txt",
+            &out,
+            &mut used,
+        );
+
+        assert!(result.is_success(), "{:?}", result.failure);
+        assert_ne!(result.target_name, "file.txt", "имя должно отличаться");
+        assert_eq!(
+            fs::read(out.join("file.txt")).expect("сентинел"),
+            b"SENTINEL",
+            "существующий файл нельзя перезаписывать"
+        );
+        assert_eq!(
+            fs::read(out.join(&result.target_name)).expect("восстановленный"),
+            b"Hello, exFAT!"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Регрессия: `..\..\x`, `C:\x`, `a:b`, `CON.txt`, `<no name>` создают
+    /// обычные файлы строго внутри целевой папки.
+    #[test]
+    fn hostile_names_create_files_inside_target_dir() {
+        let (base, img_path, mut device, mut volume, out) = recovery_fixture("hostile");
+        let device_path = img_path.display().to_string();
+
+        let expected = [
+            (r"..\..\x", ".._.._x"),
+            (r"C:\x", "C__x"),
+            ("a:b", "a_b"),
+            ("CON.txt", "_CON.txt"),
+            ("<no name>", "_no name_"),
+        ];
+
+        let mut used = HashSet::new();
+        let mut engine = RecoveryEngine::new(&mut device, &mut volume);
+        for (name, safe) in expected {
+            let node = file_node_named(name);
+            let result = engine.recover_node(&node, &device_path, "/x", &out, &mut used);
+            assert!(result.is_success(), "имя {name:?}: {:?}", result.failure);
+            assert_eq!(result.target_name, safe, "имя {name:?} должно санитизироваться");
+            let created = out.join(&result.target_name);
+            assert!(created.is_file(), "файл {created:?} должен существовать внутри out");
+            assert_eq!(fs::read(&created).expect("чтение"), b"Hello, exFAT!");
+        }
+
+        // Ровно 5 файлов, все — внутри целевой папки.
+        assert_eq!(fs::read_dir(&out).expect("read_dir").count(), expected.len());
+        let out_canon = out.canonicalize().expect("out канонизирован");
+        for entry in fs::read_dir(&out).expect("read_dir") {
+            let path = entry.expect("entry").path();
+            let canon = path.canonicalize().expect("канонизация");
+            assert!(canon.starts_with(&out_canon), "{canon:?} вне {out_canon:?}");
+        }
+        // Рядом с целевой папкой нет посторонних файлов (нет выхода на уровень выше).
+        let mut siblings: Vec<String> = fs::read_dir(&base)
+            .expect("base")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        siblings.sort();
+        assert_eq!(siblings, vec!["out".to_string(), "src.img".to_string()]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Общая обвязка: образ тестового тома + открытый том + целевая папка
+    /// в отдельном каталоге (образ лежит в родителе — эвристика «тот же
+    /// каталог» не срабатывает, target лежит в подкаталоге `out`).
+    fn recovery_fixture(tag: &str) -> (PathBuf, PathBuf, ImageFileDevice, Volume, PathBuf) {
+        let img = crate::testimg::Layout::default().build();
+        let base = std::env::temp_dir().join(format!("exfat_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("base");
+        let img_path = base.join("src.img");
+        fs::write(&img_path, &img).expect("образ");
+
+        let mut device = ImageFileDevice::open(&img_path).expect("устройство");
+        let volume = Volume::open(&mut device).expect("том");
+        let device = ImageFileDevice::open(&img_path).expect("устройство");
+        let out = base.join("out");
+        (base, img_path, device, volume, out)
+    }
+
+    /// Файл-узел с данными hello.txt (кластер 5, 13 байт, NoFatChain).
+    fn file_node_named(name: &str) -> FileNode {
+        FileNode {
+            name: name.to_string(),
+            attributes: 0x20,
+            deleted: true,
+            first_cluster: 5,
+            data_length: 13,
+            no_fat_chain: true,
+            is_directory: false,
+            parent: None,
+            children: Vec::new(),
+            index: 0,
+            status: crate::vfs::RecoveryStatus::Unknown,
+        }
     }
 
     /// Несуществующая цель: канонизируется ближайший существующий родитель,

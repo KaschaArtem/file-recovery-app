@@ -14,6 +14,63 @@ use crate::util::le_u16;
 /// Размер одной записи каталога.
 pub const ENTRY_SIZE: usize = 32;
 
+/// Санитизировать имя файла перед созданием файла на целевом носителе.
+///
+/// Windows запрещает в именах файлов символы `\ / : * ? " < > |` и
+/// управляющие символы — такие байты могут прийти из повреждённой записи
+/// каталога и разрешить выход за пределы целевой папки (`..\..\x`),
+/// ссылку на другой диск (`C:\x`) или имя-устройство (`CON.txt`).
+///
+/// Правила:
+/// * запрещённые и управляющие символы заменяются на `_`;
+/// * убираются хвостовые точки и пробелы (Windows отрезает их при
+///   создании файла, иначе созданное имя не совпало бы с запрошенным);
+/// * пустое имя, `.`, `..` и имена из одних точек/пробелов → `_`;
+/// * зарезервированные имена (`CON`, `PRN`, `AUX`, `NUL`, `COM1`…`COM9`,
+///   `LPT1`…`LPT9`), включая вид с расширением (`CON.txt`), получают
+///   префикс `_`;
+/// * заглушка `<no name>` (пустое имя из записи каталога) превращается
+///   в `_no name_` и не попадает в имя файла как есть.
+pub fn sanitize_file_name(name: &str) -> String {
+    /// Символы, запрещённые в именах файлов Windows.
+    const ILLEGAL: [char; 9] = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+
+    let mut out: String = name
+        .chars()
+        .map(|c| if c.is_control() || ILLEGAL.contains(&c) { '_' } else { c })
+        .collect();
+
+    // Хвостовые точки и пробелы Windows молча отрезает — убираем сами,
+    // чтобы созданное имя совпадало с запрошенным.
+    while out.ends_with(['.', ' ']) {
+        out.pop();
+    }
+    if out.is_empty() {
+        return "_".to_string();
+    }
+
+    // Зарезервированные имена: проверяется часть до первой точки
+    // (`CON.txt`, `con.tar.gz` — тоже зарезервированы).
+    let base = out.split('.').next().unwrap_or("");
+    if is_reserved_name(base) {
+        out.insert(0, '_');
+    }
+    out
+}
+
+/// Имя Windows зарезервировано системой (консоль/устройства).
+fn is_reserved_name(base: &str) -> bool {
+    let upper = base.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    // COM1..COM9, LPT1..LPT9 (COM0/LPT0 зарезервированы не являются).
+    upper.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && upper.as_bytes()[3].is_ascii_digit()
+        && upper.as_bytes()[3] != b'0'
+}
+
 /// Флаги атрибутов exFAT.
 pub mod attrs {
     pub const READ_ONLY: u16 = 0x0001;
@@ -399,5 +456,60 @@ mod tests {
         let mut partial = vec![0u8; 32];
         partial[0] = 0x85;
         assert!(parse_entries(&partial).is_empty());
+    }
+
+    #[test]
+    fn sanitizes_illegal_characters() {
+        // Запрещённые символы → `_`.
+        assert_eq!(sanitize_file_name(r"..\..\x"), ".._.._x");
+        assert_eq!(sanitize_file_name(r"C:\x"), "C__x");
+        assert_eq!(sanitize_file_name("a:b"), "a_b");
+        assert_eq!(sanitize_file_name("a/b*c?d\"e|f<g>h"), "a_b_c_d_e_f_g_h");
+        // Управляющие символы → `_`.
+        assert_eq!(sanitize_file_name("bell\u{7}tab\u{9}"), "bell_tab_");
+        // Валидные имена не меняются.
+        assert_eq!(sanitize_file_name("report.txt"), "report.txt");
+        assert_eq!(sanitize_file_name(".hidden"), ".hidden");
+        assert_eq!(sanitize_file_name("имя файла.png"), "имя файла.png");
+    }
+
+    #[test]
+    fn sanitizes_dots_spaces_and_empty_names() {
+        // `.`, `..`, пустое и имя из пробелов → `_`.
+        assert_eq!(sanitize_file_name("."), "_");
+        assert_eq!(sanitize_file_name(".."), "_");
+        assert_eq!(sanitize_file_name(""), "_");
+        assert_eq!(sanitize_file_name("   "), "_");
+        assert_eq!(sanitize_file_name("..."), "_");
+        // Хвостовые точки и пробелы убираются.
+        assert_eq!(sanitize_file_name("name."), "name");
+        assert_eq!(sanitize_file_name("name. "), "name");
+        assert_eq!(sanitize_file_name("name  "), "name");
+        // Точки в середине и ведущие — остаются.
+        assert_eq!(sanitize_file_name("v1.2.3"), "v1.2.3");
+        assert_eq!(sanitize_file_name("..hidden"), "..hidden");
+    }
+
+    #[test]
+    fn sanitizes_reserved_windows_names() {
+        // Зарезервированные имена, с расширением и без, в любом регистре.
+        assert_eq!(sanitize_file_name("CON"), "_CON");
+        assert_eq!(sanitize_file_name("con.txt"), "_con.txt");
+        assert_eq!(sanitize_file_name("NUL.txt"), "_NUL.txt");
+        assert_eq!(sanitize_file_name("com1"), "_com1");
+        assert_eq!(sanitize_file_name("LPT9.bin"), "_LPT9.bin");
+        assert_eq!(sanitize_file_name("Aux.tar.gz"), "_Aux.tar.gz");
+        // Не зарезервированные — не трогаем.
+        assert_eq!(sanitize_file_name("COM0"), "COM0");
+        assert_eq!(sanitize_file_name("COM10"), "COM10");
+        assert_eq!(sanitize_file_name("console.txt"), "console.txt");
+        assert_eq!(sanitize_file_name("NULed"), "NULed");
+    }
+
+    #[test]
+    fn sanitizes_no_name_placeholder() {
+        // Заглушка пустого имени не должна попадать в имя файла как есть.
+        assert_eq!(sanitize_file_name("<no name>"), "_no name_");
+        assert_ne!(sanitize_file_name("<no name>"), "<no name>");
     }
 }
