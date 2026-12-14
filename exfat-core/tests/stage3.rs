@@ -132,6 +132,57 @@ fn finds_orphaned_chains_in_lost_files() {
     std::fs::remove_file(&path).ok();
 }
 
+/// NoFatChain-каталог на несколько кластеров с нулевыми FAT-записями:
+/// читаются все файлы, включая записи во втором кластере каталога.
+#[test]
+fn reads_multicluster_nofatchain_directory() {
+    let (path, fs) = build_fs("multi.img");
+
+    let multi = fs
+        .children_of(fs.root)
+        .find(|n| n.name == "multi")
+        .expect("каталог multi должен существовать");
+    assert!(multi.is_directory);
+    assert!(multi.no_fat_chain, "multi — NoFatChain-каталог");
+    assert_eq!(
+        multi.data_length,
+        (exfat_core::testimg::CLUSTER_SIZE * 2) as u64,
+        "каталог занимает два кластера"
+    );
+
+    // Все файлы каталога: 42 заполнителя первого кластера и deep1/deep2,
+    // чьи записи лежат во втором кластере каталога.
+    let names: Vec<&str> = fs
+        .children_of(multi.index)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert_eq!(
+        names.len(),
+        44,
+        "прочитано {} из 44 записей каталога: {names:?}",
+        names.len()
+    );
+    assert!(names.contains(&"deep1.txt"), "нет deep1.txt: {names:?}");
+    assert!(names.contains(&"deep2.txt"), "нет deep2.txt: {names:?}");
+
+    // Условие воспроизводимости: FAT-записи кластеров каталога нулевые —
+    // чтение только по FAT находит лишь первый кластер.
+    let mut device = ImageFileDevice::open(&path).expect("открытие образа");
+    let mut volume = Volume::open(&mut device).expect("открытие тома");
+    assert_eq!(
+        volume.fat.entry_value(&mut device, 15).expect("FAT[15]"),
+        Some(0),
+        "FAT[15] должен быть нулевым"
+    );
+    assert_eq!(
+        volume.fat.entry_value(&mut device, 16).expect("FAT[16]"),
+        Some(0),
+        "FAT[16] должен быть нулевым"
+    );
+
+    std::fs::remove_file(&path).ok();
+}
+
 #[test]
 fn no_panics_on_garbage_directory() {
     // Образ с полностью затёртым корневым каталогом.

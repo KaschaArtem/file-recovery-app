@@ -128,15 +128,21 @@ impl VirtualFileSystem {
 
         // Все кластеры, уже занятые деревом (для поиска потерянных цепочек).
         let mut used_clusters: HashSet<u32> = HashSet::new();
+        // Кластеры посещённых каталогов (защита от циклов в дереве).
+        let mut visited_dirs: HashSet<u32> = HashSet::new();
 
         fs.walk(
             volume,
             device,
             0,
             root_cluster,
+            0,
+            true,  // no_fat_chain корня (ирелевантен: корень всегда по FAT)
+            true,  // is_root
             cluster_size,
             0,
             &mut used_clusters,
+            &mut visited_dirs,
             progress,
         )?;
 
@@ -292,9 +298,15 @@ impl VirtualFileSystem {
         Ok(added)
     }
 
-    /// Рекурсивный обход каталога `cluster`, заполняющий узлы с родителем `parent`.
-    // Параметры разнесены по рекурсивным вызовам; объединять их в структуру
-    // ради линтера — значит усложнять читаемость без выигрыша.
+    /// Рекурсивный обход каталога, заполняющий узлы с родителем `parent`.
+    ///
+    /// `cluster` / `data_length` / `no_fat_chain` — параметры самого
+    /// обходимого каталога; `is_root` — корень, который всегда читается
+    /// по FAT (его узел хранит `no_fat_chain: true` и `data_length: 0`:
+    /// в загрузочной записи длины корня нет).
+    ///
+    /// Параметры разнесены по рекурсивным вызовам; объединять их в структуру
+    /// ради линтера — значит усложнять читаемость без выигрыша.
     #[allow(clippy::too_many_arguments)]
     fn walk(
         &mut self,
@@ -302,9 +314,13 @@ impl VirtualFileSystem {
         device: &mut dyn BlockDevice,
         parent: usize,
         cluster: u32,
+        data_length: u64,
+        no_fat_chain: bool,
+        is_root: bool,
         cluster_size: u64,
         depth: usize,
         used: &mut HashSet<u32>,
+        visited: &mut HashSet<u32>,
         progress: &mut dyn FnMut(ScanProgress),
     ) -> Result<(), RecoveryError> {
         if depth > MAX_DEPTH || self.nodes.len() >= MAX_NODES {
@@ -313,19 +329,39 @@ impl VirtualFileSystem {
         if cluster < 2 {
             return Ok(());
         }
+        // Защита от циклов: каталог, чей первый кластер уже посещён,
+        // повторно не читается (иначе A → B → A строит дерево бесконечно).
+        if visited.contains(&cluster) {
+            return Ok(());
+        }
 
-        // Цепочка кластеров каталога (FAT или последовательная).
-        let chain = if volume.boot.cluster_count > 0 {
-            let limit = MAX_CHAIN.min(volume.boot.cluster_count as usize);
-            volume.fat.chain(device, cluster, limit).unwrap_or_else(|_| vec![cluster])
+        // Цепочка кластеров каталога.
+        let chain = if is_root {
+            // Корень всегда по FAT (см. doc у метода).
+            Self::fat_chain(volume, device, cluster)
+        } else if no_fat_chain {
+            // NoFatChain-каталог: кластеры лежат подряд от `first_cluster`,
+            // их FAT-записи нулевые — чтение по FAT теряет всё начиная со
+            // второго кластера. Число кластеров — по DataLength каталога.
+            let count = data_length
+                .div_ceil(cluster_size.max(1))
+                .max(1)
+                .min(volume.boot.cluster_count as u64);
+            let start = cluster as u64;
+            (0..count)
+                .map(|i| start + i)
+                .take_while(|&c| c <= u32::MAX as u64)
+                .map(|c| c as u32)
+                .collect()
         } else {
-            vec![cluster]
+            Self::fat_chain(volume, device, cluster)
         };
         if chain.is_empty() {
             return Ok(());
         }
         for &c in &chain {
             used.insert(c);
+            visited.insert(c);
         }
 
         let offsets: Vec<u64> = chain
@@ -353,6 +389,8 @@ impl VirtualFileSystem {
             let index = node.index;
             let is_dir = node.is_directory;
             let child_cluster = node.first_cluster;
+            let child_length = node.data_length;
+            let child_nofat = node.no_fat_chain;
 
             self.nodes.push(node);
             if let Some(p) = self.nodes.get_mut(parent) {
@@ -365,15 +403,33 @@ impl VirtualFileSystem {
                     device,
                     index,
                     child_cluster,
+                    child_length,
+                    child_nofat,
+                    false,
                     cluster_size,
                     depth + 1,
                     used,
+                    visited,
                     progress,
                 )?;
             }
         }
 
         Ok(())
+    }
+
+    /// Цепочка кластеров каталога по FAT: не больше [`MAX_CHAIN`] звеньев
+    /// и не больше числа кластеров тома; при ошибке чтения — один кластер.
+    fn fat_chain(volume: &mut Volume, device: &mut dyn BlockDevice, cluster: u32) -> Vec<u32> {
+        if volume.boot.cluster_count > 0 {
+            let limit = MAX_CHAIN.min(volume.boot.cluster_count as usize);
+            volume
+                .fat
+                .chain(device, cluster, limit)
+                .unwrap_or_else(|_| vec![cluster])
+        } else {
+            vec![cluster]
+        }
     }
 
     /// Оценка восстанавливаемости узла по Allocation Bitmap.

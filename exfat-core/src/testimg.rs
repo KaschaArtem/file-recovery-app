@@ -126,6 +126,11 @@ impl Layout {
             9,  // gone.txt
             11, // конец цепочки partial.bin
             12, // потерявшаяся цепочка (кандидат в $LostFiles)
+            17, // deep1.txt (данные в каталоге multi)
+            18, // deep2.txt
+            // Кластеры 15 и 16 (каталог multi, NoFatChain) намеренно
+            // остаются с НУЛЕВЫМИ FAT-записями: их содержимое читается
+            // только последовательно (см. P0-3).
         ] {
             let idx = cluster as usize * 4;
             if idx + 4 <= fat.len() {
@@ -144,7 +149,7 @@ impl Layout {
         //    (CLUSTER_TO_BITMAP_ENT = clu - 2).
         //    Заняты: 2 (bitmap), 3 (upcase), 4 (root), 5 (hello.txt),
         //            7 (docs), 8 (report.txt), 9 (gone.txt — данные затёрты),
-        //            10 (partial.bin).
+        //            10 (partial.bin), 15..18 (каталог multi + deep1/deep2).
         //    Свободны: 6 (deleted.docx), 11 (хвост partial), 12 (orphan),
         //              13, 14 (кандидаты Raw Carving).
         if let Some(off) = self.cluster_offset(self.bitmap_cluster) {
@@ -152,7 +157,11 @@ impl Layout {
             // Бит (кластер - 2): кластеры 2..9 → биты 0..7 (байт 0),
             // свободен только кластер 6 → бит 4 = 0.
             img[off] = 0b1110_1111; // кластеры 2..9:   свободен только 6
-            img[off + 1] = 0b0000_0001; // кластеры 10..17: занят только 10
+            // Кластеры 10..17: заняты 10, 15, 16, 17 (байты 1: биты 0,5,6,7);
+            // свободны 11 (хвост partial), 12 (orphan), 13, 14 (carving).
+            img[off + 1] = 0b1110_0001;
+            // Кластер 18 (данные deep2.txt) — бит 0 второго байта.
+            img[off + 2] = 0b0000_0001;
         }
 
         // 7. Up-case Table (кластер 3): 128 ASCII-символов + контрольная сумма.
@@ -164,7 +173,8 @@ impl Layout {
             );
         }
 
-        // 8. Корневой каталог (кластер 4) и каталог docs (кластер 7).
+        // 8. Корневой каталог (кластер 4), каталог docs (кластер 7) и
+        //    NoFatChain-каталог multi (кластеры 15..16).
         if let Some(off) = self.cluster_offset(self.root_cluster) {
             let entries = self.build_root_entries();
             let off = off as usize;
@@ -173,6 +183,13 @@ impl Layout {
         }
         if let Some(off) = self.cluster_offset(7) {
             let entries = Layout::build_docs_entries();
+            let off = off as usize;
+            let end = (off + entries.len()).min(img.len());
+            img[off..end].copy_from_slice(&entries[..end - off]);
+        }
+        // Кластеры 15 и 16 идут в куче подряд — пишем одним куском.
+        if let Some(off) = self.cluster_offset(15) {
+            let entries = Layout::build_multi_entries();
             let off = off as usize;
             let end = (off + entries.len()).min(img.len());
             img[off..end].copy_from_slice(&entries[..end - off]);
@@ -259,6 +276,10 @@ impl Layout {
     /// ├── hello.txt        (активный, кластер 5, NoFatChain)
     /// ├── docs/            (каталог, кластер 7)
     /// │   └── report.txt   (активный, кластер 8)
+    /// ├── multi/           (NoFatChain-каталог, кластеры 15..16, FAT нулевой)
+    /// │   ├── f00..f39.dat, longname_padding_*.dat  (заполнители 1-го кластера)
+    /// │   ├── deep1.txt    (активный, кластер 17 — запись во 2-м кластере)
+    /// │   └── deep2.txt    (активный, кластер 18)
     /// ├── deleted.docx     (удалённый, кластер 6 — свободен → Intact)
     /// ├── gone.txt         (удалённый, кластер 9 — занят → Overwritten)
     /// └── partial.bin      (удалённый, цепочка 10→11 — частично занят → Partial)
@@ -302,6 +323,15 @@ impl Layout {
         // Каталог "docs" (кластер 7, атрибут DIRECTORY).
         out.extend_from_slice(&file_entry_set("docs", 0x10, Some((7u32, CLUSTER_SIZE as u64))));
 
+        // Каталог "multi" (кластеры 15 и 16, NoFatChain): его FAT-записи
+        // намеренно нулевые — содержимое читается только последовательно
+        // (см. P0-3: чтение NoFatChain-каталогов в vfs::walk).
+        out.extend_from_slice(&file_entry_set(
+            "multi",
+            0x10,
+            Some((15u32, CLUSTER_SIZE as u64 * 2)),
+        ));
+
         // Удалённые файлы: старший бит типа записи сброшен (0x85 → 0x05).
         let mut deleted = file_entry_set(
             "deleted.docx",
@@ -329,7 +359,47 @@ impl Layout {
     pub fn build_docs_entries() -> Vec<u8> {
         file_entry_set("report.txt", 0x20, Some((8u32, b"Quarterly report.".len() as u64)))
     }
+
+    /// Содержимое NoFatChain-каталога `multi` (кластеры 15 и 16).
+    ///
+    /// Первый кластер заполнен записями ровно под завязку: 40 наборов с
+    /// коротким именем (3 записи × 32 = 96 байт) и 2 набора с длинным
+    /// именем (4 записи × 32 = 128 байт) — 40 × 96 + 2 × 128 = 4096 байт.
+    /// Записи deep1.txt и deep2.txt лежат в начале второго кластера:
+    /// чтение только первого кластера их не находит.
+    pub fn build_multi_entries() -> Vec<u8> {
+        let mut out = Vec::new();
+        for i in 0..40u8 {
+            out.extend_from_slice(&file_entry_set(&format!("f{i:02}.dat"), 0x20, None));
+        }
+        // Имя из 23 символов → File + Stream + 2 Name = 4 записи = 128 байт.
+        for i in 0..2u8 {
+            out.extend_from_slice(&file_entry_set(
+                &format!("longname_padding_{i:02}.dat"),
+                0x20,
+                None,
+            ));
+        }
+        debug_assert_eq!(out.len(), CLUSTER_SIZE, "первый кластер должен быть заполнен под завязку");
+
+        out.extend_from_slice(&file_entry_set(
+            "deep1.txt",
+            0x20,
+            Some((17u32, DEEP1_CONTENT.len() as u64)),
+        ));
+        out.extend_from_slice(&file_entry_set(
+            "deep2.txt",
+            0x20,
+            Some((18u32, DEEP2_CONTENT.len() as u64)),
+        ));
+        out
+    }
 }
+
+/// Данные `deep1.txt` (кластер 17, запись — во втором кластере каталога).
+const DEEP1_CONTENT: &[u8] = b"Deep file number one.";
+/// Данные `deep2.txt` (кластер 18, запись — во втором кластере каталога).
+const DEEP2_CONTENT: &[u8] = b"Deep file number two.";
 
 /// Данные кластеров файлов тестового образа.
 pub fn file_payloads(_layout: &Layout) -> Vec<(u32, Vec<u8>)> {
@@ -347,6 +417,9 @@ pub fn file_payloads(_layout: &Layout) -> Vec<(u32, Vec<u8>)> {
         (11, vec![0xBBu8; CLUSTER_SIZE]),
         // Кластер 12 — «потерявшаяся» цепочка (не упоминается в каталогах).
         (12, b"orphaned chain data".to_vec()),
+        // Данные файлов каталога multi (записи — во втором кластере каталога).
+        (17, DEEP1_CONTENT.to_vec()),
+        (18, DEEP2_CONTENT.to_vec()),
         // Кластеры 13 и 14 свободны в Bitmap, но содержат сигнатуры форматов —
         // кандидаты для Raw Carving (этап 6).
         (13, fake_jpeg()),
