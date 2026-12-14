@@ -5,7 +5,9 @@
 //! * восстановление карвинг-файла с проверкой содержимого;
 //! * адаптивный размер чанка чтения для больших томов.
 
-use exfat_core::device::ImageFileDevice;
+use exfat_core::carve::{carve_free_space, carve_free_space_limited, CarveKind};
+use exfat_core::device::{BlockDevice, ImageFileDevice};
+use exfat_core::error::{IoError, IoResult};
 use exfat_core::recovery::batch_recover;
 use exfat_core::testimg::{self, Layout};
 use exfat_core::vfs::{VirtualFileSystem, CARVED_FILES_DIR};
@@ -36,6 +38,20 @@ fn fixture(name: &str) -> Fixture {
         volume,
         fs,
     }
+}
+
+/// Открыть модифицированный образ для карвинга без построения дерева.
+fn open_image(img: &[u8], name: &str) -> (String, ImageFileDevice, Volume) {
+    let path = {
+        let mut p = std::env::temp_dir();
+        p.push(format!("exfat_stage6_{}_{}", std::process::id(), name));
+        p.display().to_string()
+    };
+    std::fs::write(&path, img).expect("запись образа");
+
+    let mut device = ImageFileDevice::open(&path).expect("открытие образа");
+    let volume = Volume::open(&mut device).expect("открытие тома");
+    (path, device, volume)
 }
 
 #[test]
@@ -205,6 +221,187 @@ fn no_carved_files_without_signatures() {
         .carve_into(&mut device, &volume, &mut |_, _| {})
         .expect("карвинг");
     assert_eq!(added, 0, "без сигнатур не должно быть находок");
+
+    std::fs::remove_file(&path).ok();
+}
+
+/// Устройство, отказывающее читать заданные диапазоны смещений.
+struct FailingDevice {
+    inner: ImageFileDevice,
+    fail: Vec<(u64, u64)>,
+}
+
+impl BlockDevice for FailingDevice {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> IoResult<usize> {
+        let end = offset.saturating_add(buf.len() as u64);
+        if self.fail.iter().any(|&(s, e)| offset < e && s < end) {
+            return Err(IoError::ReadFailed {
+                offset,
+                requested: buf.len(),
+                code: 0,
+            });
+        }
+        self.inner.read_at(offset, buf)
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+
+    fn total_size(&self) -> u64 {
+        self.inner.total_size()
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+}
+
+/// P0-5: чтение прогона частями не должно пропускать его остаток —
+/// сигнатура в 100-м свободном кластере должна быть найдена.
+#[test]
+fn carve_finds_signature_in_100th_free_cluster() {
+    let layout = Layout::default();
+    let mut img = layout.build();
+
+    // Свободные кластеры — по битам Allocation Bitmap (бит N = кластер N + 2).
+    let bitmap_off = layout
+        .cluster_offset(layout.bitmap_cluster)
+        .expect("смещение bitmap") as usize;
+    let free: Vec<u32> = (2..layout.cluster_count)
+        .filter(|&c| {
+            let bit = (c - 2) as usize;
+            img[bitmap_off + bit / 8] & (1u8 << (bit % 8)) == 0
+        })
+        .collect();
+    assert!(free.len() >= 100, "свободных кластеров: {}", free.len());
+    let target = free[99];
+
+    let png = testimg::fake_png();
+    let off = layout
+        .cluster_offset(target)
+        .expect("смещение целевого кластера") as usize;
+    img[off..off + png.len()].copy_from_slice(&png);
+
+    let (path, mut device, volume) = open_image(&img, "carve100.img");
+    let report = carve_free_space(&mut device, &volume, &mut |_, _| {}).expect("карвинг");
+
+    let found = report
+        .files
+        .iter()
+        .find(|f| f.first_cluster == target)
+        .unwrap_or_else(|| {
+            panic!(
+                "сигнатура в 100-м свободном кластере {target} не найдена: {:?}",
+                report.files
+            )
+        });
+    assert_eq!(found.kind, CarveKind::Png);
+    assert!(!found.truncated);
+
+    std::fs::remove_file(&path).ok();
+}
+
+/// P0-5: файл, пересекающий границу пачки (64 кластера), дочитывается
+/// по свободным кластерам до маркера конца.
+#[test]
+fn carve_reads_file_longer_than_64_clusters() {
+    let layout = Layout::default();
+    let mut img = layout.build();
+
+    // PNG из 100 кластеров: подпись в кластере 19 (первый свободный
+    // кластер большого прогона), маркер IEND — в кластере 118.
+    let start = 19u32;
+    let end = 118u32;
+    let sig = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let off = layout
+        .cluster_offset(start)
+        .expect("смещение начала файла") as usize;
+    img[off..off + sig.len()].copy_from_slice(&sig);
+    let mark = layout
+        .cluster_offset(end)
+        .expect("смещение конца файла") as usize;
+    img[mark..mark + 4].copy_from_slice(b"IEND");
+    img[mark + 4..mark + 8].copy_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+
+    let (path, mut device, volume) = open_image(&img, "carve_long.img");
+    let report = carve_free_space(&mut device, &volume, &mut |_, _| {}).expect("карвинг");
+
+    let found = report
+        .files
+        .iter()
+        .find(|f| f.first_cluster == start)
+        .unwrap_or_else(|| panic!("файл из 100 кластеров не найден: {:?}", report.files));
+    assert!(
+        !found.truncated,
+        "маркер конца за границей пачки должен быть найден"
+    );
+    // IEND начинается в 100-м кластере файла: (118 - 19) * 4096 + 4 + 4.
+    let expected = (end - start) as u64 * testimg::CLUSTER_SIZE as u64 + 8;
+    assert_eq!(found.data_length, expected);
+
+    std::fs::remove_file(&path).ok();
+}
+
+/// P0-5: ошибка чтения одного кластера не должна пропускать весь прогон —
+/// сигнатура после сбойного кластера в той же пачке находится.
+#[test]
+fn carve_continues_after_single_cluster_read_error() {
+    let layout = Layout::default();
+    let mut img = layout.build();
+
+    // JPEG в кластере 60 — после сбойного кластера 50 в том же пачке.
+    let jpeg = testimg::fake_jpeg();
+    let off = layout
+        .cluster_offset(60)
+        .expect("смещение кластера 60") as usize;
+    img[off..off + jpeg.len()].copy_from_slice(&jpeg);
+
+    let (path, device, volume) = open_image(&img, "carve_err.img");
+    let fail_start = layout
+        .cluster_offset(50)
+        .expect("смещение кластера 50");
+    let mut faulty = FailingDevice {
+        inner: device,
+        fail: vec![(fail_start, fail_start + testimg::CLUSTER_SIZE as u64)],
+    };
+
+    let report = carve_free_space(&mut faulty, &volume, &mut |_, _| {}).expect("карвинг");
+
+    assert!(
+        report.files.iter().any(|f| f.first_cluster == 60),
+        "ошибка чтения кластера 50 не должна пропускать прогон: {:?}",
+        report.files
+    );
+
+    std::fs::remove_file(&path).ok();
+}
+
+/// P0-5: лимит проверенного объёма сохраняется, и достижение лимита
+/// показывается в отчёте.
+#[test]
+fn carve_reports_scan_limit_reached() {
+    let img = Layout::default().build();
+    let (path, mut device, volume) = open_image(&img, "carve_limit.img");
+
+    // Лимит меньше объёма свободного места тома (~1 МиБ): сканирование
+    // останавливается досрочно, факт остановки попадает в отчёт.
+    let limit = 64 * 1024u64;
+    let report =
+        carve_free_space_limited(&mut device, &volume, limit, &mut |_, _| {}).expect("карвинг");
+
+    assert!(
+        report.scan_limit_reached,
+        "достигнутый лимит должен быть показан в отчёте"
+    );
+    assert!(
+        report.bytes_scanned >= limit,
+        "прочитано меньше лимита: {} < {limit}",
+        report.bytes_scanned
+    );
+    // Сигнатуры до лимита найдены.
+    assert!(report.files.iter().any(|f| f.kind == CarveKind::Jpeg));
+    assert!(report.files.iter().any(|f| f.kind == CarveKind::Png));
 
     std::fs::remove_file(&path).ok();
 }

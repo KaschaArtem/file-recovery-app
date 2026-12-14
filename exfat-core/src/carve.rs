@@ -129,6 +129,9 @@ pub struct CarveReport {
     pub clusters_scanned: u64,
     /// Общий объём проверенного свободного пространства (байт).
     pub bytes_scanned: u64,
+    /// Достигнут лимит проверенного объёма — сканирование остановлено
+    /// досрочно (см. [`carve_free_space_limited`]).
+    pub scan_limit_reached: bool,
 }
 
 /// Просканировать свободные кластеры тома в поисках сигнатур.
@@ -137,6 +140,20 @@ pub struct CarveReport {
 pub fn carve_free_space(
     device: &mut dyn BlockDevice,
     volume: &Volume,
+    progress: &mut dyn FnMut(u64, u64),
+) -> IoResult<CarveReport> {
+    carve_free_space_limited(device, volume, MAX_SCAN_BYTES, progress)
+}
+
+/// Просканировать свободные кластеры с явным лимитом объёма.
+///
+/// Карвинг не должен превращать сканирование в чтение всего свободного
+/// места тома: при достижении `max_scan_bytes` проверка прекращается,
+/// а в отчёте выставляется [`CarveReport::scan_limit_reached`].
+pub fn carve_free_space_limited(
+    device: &mut dyn BlockDevice,
+    volume: &Volume,
+    max_scan_bytes: u64,
     progress: &mut dyn FnMut(u64, u64),
 ) -> IoResult<CarveReport> {
     let cluster_size = volume.cluster_size.max(1) as usize;
@@ -158,99 +175,151 @@ pub fn carve_free_space(
     let mut last_progress = std::time::Instant::now();
 
     let mut cluster = 2u32;
-    while cluster < cluster_count && report.files.len() < MAX_CARVED_FILES {
-        // Пропуск выделенных кластеров пачками.
+    'runs: while cluster < cluster_count && report.files.len() < MAX_CARVED_FILES {
+        // Пропуск выделенных кластеров.
         if !volume.bitmap.is_free(cluster) {
             cluster += 1;
             continue;
         }
 
-        // Определяем границы свободного прогона.
+        // Границы свободного прогона.
         let run_start = cluster;
         let mut run_end = cluster;
-        while run_end < cluster_count
-            && volume.bitmap.is_free(run_end)
-            && (run_end - run_start) < MAX_CARVE_CLUSTERS as u32
-        {
+        while run_end < cluster_count && volume.bitmap.is_free(run_end) {
             run_end += 1;
         }
 
-        // Читаем свободный прогон (не больше буфера).
-        let run_len = (run_end - run_start) as usize;
-        let read_len = run_len.min(batch.len() / cluster_size.max(1));
-        if read_len == 0 {
-            cluster = run_end;
-            continue;
-        }
-        let buf = &mut batch[..read_len * cluster_size];
-        let mut filled = 0usize;
-        for i in 0..read_len {
-            let c = run_start + i as u32;
-            let offset = match volume.cluster_offset(c) {
-                Some(o) => o,
-                None => break,
-            };
-            match device.read_at(offset, &mut buf[filled..filled + cluster_size]) {
-                Ok(n) if n > 0 => {
-                    // Дозаполняем нулями, если прочитано меньше кластера.
-                    for b in buf[filled + n..filled + cluster_size].iter_mut() {
-                        *b = 0;
-                    }
-                    filled += cluster_size;
+        // Прогон читается пачками по SCAN_BATCH кластеров: следующая
+        // пачка начинается там, где закончилась прочитанная часть, —
+        // остаток прогона не пропускается (раньше чтение части прогона
+        // прыгало сразу на run_end).
+        let mut pos = run_start;
+        while pos < run_end && report.files.len() < MAX_CARVED_FILES {
+            let take = SCAN_BATCH.min((run_end - pos) as usize);
+            let buf = &mut batch[..take * cluster_size];
+            let mut filled = 0usize;
+            for i in 0..take {
+                let c = pos + i as u32;
+                let Some(offset) = volume.cluster_offset(c) else {
+                    break; // кластер вне кучи — читать нечего
+                };
+                let dst = &mut buf[filled * cluster_size..(filled + 1) * cluster_size];
+                match device.read_at(offset, dst) {
+                    Ok(n) if n >= cluster_size => {}
+                    Ok(n) => dst[n..].fill(0),
+                    // Ошибка чтения одного кластера не прерывает прогон:
+                    // кластер считается нулями, сканирование продолжается.
+                    Err(_) => dst.fill(0),
                 }
-                _ => break,
+                filled += 1;
             }
-        }
-        if filled == 0 {
-            cluster = run_end;
-            continue;
-        }
-        let data = &buf[..filled];
+            if filled == 0 {
+                break; // прочитать не удалось — выходим из прогона
+            }
+            let data = &buf[..filled * cluster_size];
 
-        report.clusters_scanned += read_len as u64;
-        report.bytes_scanned += filled as u64;
+            report.clusters_scanned += filled as u64;
+            report.bytes_scanned += filled as u64 * cluster_size as u64;
 
-        // Лимит объёма: карвинг не должен читать весь свободный том.
-        let limit_reached = report.bytes_scanned >= MAX_SCAN_BYTES;
+            // Позиция продолжения сканирования: растёт вперёд, если файл
+            // дочитывался за границей пачки (его кластеры уже прочитаны).
+            let mut resume = pos + filled as u32;
 
-        // Поиск сигнатур на границах кластеров внутри прогона.
-        let mut i = 0usize;
-        while i + 3 < data.len() && report.files.len() < MAX_CARVED_FILES {
-            let cluster_index = i / cluster_size;
-            let kind = match CarveKind::detect(&data[i..]) {
-                Some(k) => k,
-                None => {
+            // Поиск сигнатур на границах кластеров внутри пачки.
+            let mut i = 0usize;
+            while i + 3 < data.len() && report.files.len() < MAX_CARVED_FILES {
+                let cluster_index = i / cluster_size;
+                let Some(kind) = CarveKind::detect(&data[i..]) else {
                     i += cluster_size;
                     continue;
+                };
+
+                let start_cluster = pos + cluster_index as u32;
+                // Сколько байт файла доступно в буфере пачки.
+                let avail = (filled - cluster_index) * cluster_size;
+                let (mut length, mut truncated) = measure(data, i, kind, avail);
+
+                if truncated {
+                    // Файл пересек границу пачки: дочитываем свободные
+                    // кластеры до маркера конца или MAX_CARVE_CLUSTERS.
+                    let mut tail: Vec<u8> = Vec::new();
+                    let mut searched = 0usize;
+                    let mut ext = start_cluster + length.div_ceil(cluster_size) as u32;
+                    let file_limit = MAX_CARVE_CLUSTERS * cluster_size;
+                    loop {
+                        if length + tail.len() >= file_limit
+                            || report.bytes_scanned >= max_scan_bytes
+                            || ext >= cluster_count
+                            || !volume.bitmap.is_free(ext)
+                        {
+                            break;
+                        }
+                        let Some(offset) = volume.cluster_offset(ext) else {
+                            break;
+                        };
+                        let mut cbuf = vec![0u8; cluster_size];
+                        match device.read_at(offset, &mut cbuf) {
+                            Ok(n) if n >= cluster_size => {}
+                            Ok(n) => cbuf[n..].fill(0),
+                            Err(_) => cbuf.fill(0),
+                        }
+                        report.clusters_scanned += 1;
+                        report.bytes_scanned += cluster_size as u64;
+                        tail.extend_from_slice(&cbuf);
+
+                        // Маркер конца может начинаться в конце предыдущего
+                        // прочитанного кластера — ищем с перекрытием.
+                        let marker = kind.end_marker();
+                        let from = searched.saturating_sub(marker.len().saturating_sub(1));
+                        if let Some(rel) = find_subslice(&tail[from..], marker) {
+                            let marker_pos = from + rel;
+                            let end = marker_pos
+                                + marker.len()
+                                + kind.trailer_bytes(&tail, marker_pos);
+                            length = avail + end.min(tail.len());
+                            truncated = false;
+                            break;
+                        }
+                        searched = tail.len();
+                        ext += 1;
+                    }
+                    if truncated {
+                        length = avail + tail.len();
+                    }
+                    // Дочитанные кластеры уже проверены — сканирование
+                    // продолжается после найденного файла.
+                    resume = start_cluster + length.div_ceil(cluster_size) as u32;
                 }
-            };
 
-            let start_cluster = run_start + cluster_index as u32;
-            let (length, truncated) = measure(data, i, kind, (read_len - cluster_index) * cluster_size);
+                report.files.push(CarvedFile {
+                    kind,
+                    name: format!("carved_{start_cluster:08X}.{}", kind.extension()),
+                    first_cluster: start_cluster,
+                    data_length: length as u64,
+                    truncated,
+                });
 
-            report.files.push(CarvedFile {
-                kind,
-                name: format!("carved_{start_cluster:08X}.{}", kind.extension()),
-                first_cluster: start_cluster,
-                data_length: length as u64,
-                truncated,
-            });
+                // Пропускаем найденный файл целиком.
+                let skip_clusters = length.div_ceil(cluster_size).max(1);
+                i += skip_clusters * cluster_size;
+            }
 
-            // Пропускаем найденный файл целиком.
-            let skip_clusters = length.div_ceil(cluster_size).max(1);
-            i += skip_clusters * cluster_size;
+            pos = resume;
+
+            if last_progress.elapsed() >= std::time::Duration::from_millis(100) {
+                last_progress = std::time::Instant::now();
+                progress(report.clusters_scanned, total_free);
+            }
+
+            // Лимит проверенного объёма: карвинг не должен читать весь
+            // свободный том; остановка фиксируется в отчёте.
+            if report.bytes_scanned >= max_scan_bytes {
+                report.scan_limit_reached = true;
+                break 'runs;
+            }
         }
 
         cluster = run_end;
-
-        if limit_reached {
-            break; // лимит проверенного свободного пространства исчерпан
-        }
-
-        if last_progress.elapsed() >= std::time::Duration::from_millis(100) {
-            last_progress = std::time::Instant::now();
-            progress(report.clusters_scanned, total_free);
-        }
     }
 
     progress(report.clusters_scanned, total_free);
