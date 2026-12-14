@@ -499,7 +499,11 @@ impl<'a> RecoveryEngine<'a> {
 
             let mut buf = vec![0u8; chunk_len];
             match self.read_block_resilient(offset, &mut buf, sector_size) {
-                Ok(true) => {} // полностью прочитано
+                Ok(true) => {
+                    // Полностью прочитано — счётчик подряд идущих ошибок
+                    // сбрасывается (P0-4): единичные сбои не должны копиться.
+                    consecutive_failures = 0;
+                }
                 Ok(false) => {
                     // Часть данных заменена нулями (битые сектора).
                     damaged = true;
@@ -563,8 +567,9 @@ impl<'a> RecoveryEngine<'a> {
 
     /// Чтение блока с посекторным откатом.
     ///
-    /// Возвращает `Ok(true)` — всё прочитано, `Ok(false)` — часть секторов
-    /// заменена нулями, `Err` — блок не читается вовсе.
+    /// Возвращает `Ok(true)` — всё прочитано без единой ошибки,
+    /// `Ok(false)` — часть секторов заменена нулями (ошибка или короткое
+    /// чтение), `Err` — блок не читается вовсе.
     fn read_block_resilient(
         &mut self,
         offset: u64,
@@ -587,13 +592,19 @@ impl<'a> RecoveryEngine<'a> {
         }
     }
 
+    /// Посекторное чтение блока: сбойные сектора заменяются нулями.
+    ///
+    /// Возвращает `Ok(true)` только если **ни один** сектор не дал ошибки
+    /// и не прочитался коротко: раньше здесь возвращалось `Ok(any_ok)` —
+    /// один битый сектор среди удачных считался успехом, и файл
+    /// помечался целым (ложный успех при частично повреждённом кластере).
     fn read_sector_by_sector(
         &mut self,
         offset: u64,
         buf: &mut [u8],
         sector_size: usize,
     ) -> IoResult<bool> {
-        let mut any_ok = false;
+        let mut had_error = false;
         let mut all_failed = true;
         let mut pos = 0usize;
         while pos < buf.len() {
@@ -603,21 +614,21 @@ impl<'a> RecoveryEngine<'a> {
                 Ok(n) if n >= len => {
                     buf[pos..pos + len].copy_from_slice(&sector);
                     all_failed = false;
-                    any_ok = true;
                 }
                 Ok(n) => {
-                    // частично — остальное нулями
+                    // частично — остальное нулями (короткое чтение = сбой).
                     buf[pos..pos + n].copy_from_slice(&sector[..n]);
                     for b in buf[pos + n..pos + len].iter_mut() {
                         *b = 0;
                     }
                     all_failed = false;
-                    any_ok = true;
+                    had_error = true;
                 }
                 Err(_) => {
                     for b in buf[pos..pos + len].iter_mut() {
                         *b = 0;
                     }
+                    had_error = true;
                 }
             }
             pos += len;
@@ -629,7 +640,7 @@ impl<'a> RecoveryEngine<'a> {
                 code: 0,
             });
         }
-        Ok(any_ok)
+        Ok(!had_error)
     }
 }
 
@@ -1080,5 +1091,214 @@ mod tests {
         let text = report.to_text();
         assert!(text.contains("/a.txt"));
         assert!(text.contains("Clusters overwritten"));
+    }
+
+    /// Устройство-заглушка с управляемыми сбоями чтения.
+    ///
+    /// * `dead` — диапазоны, которые не читаются вообще (падает и блочное
+    ///   чтение, и посекторное);
+    /// * `block_only` — диапазоны, где падает только блочное чтение
+    ///   (длина больше сектора): посекторный откат читает их успешно.
+    struct FaultyDevice {
+        inner: ImageFileDevice,
+        dead: Vec<(u64, u64)>,
+        block_only: Vec<(u64, u64)>,
+        sector: u64,
+    }
+
+    impl FaultyDevice {
+        fn new(inner: ImageFileDevice) -> Self {
+            let sector = inner.sector_size() as u64;
+            Self {
+                inner,
+                dead: Vec::new(),
+                block_only: Vec::new(),
+                sector,
+            }
+        }
+
+        fn intersects(ranges: &[(u64, u64)], offset: u64, len: u64) -> bool {
+            let end = offset.saturating_add(len);
+            ranges.iter().any(|&(s, e)| offset < e && s < end)
+        }
+    }
+
+    impl BlockDevice for FaultyDevice {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> IoResult<usize> {
+            let len = buf.len() as u64;
+            if Self::intersects(&self.dead, offset, len) {
+                return Err(IoError::ReadFailed {
+                    offset,
+                    requested: buf.len(),
+                    code: 0,
+                });
+            }
+            if buf.len() as u64 > self.sector && Self::intersects(&self.block_only, offset, len) {
+                return Err(IoError::ReadFailed {
+                    offset,
+                    requested: buf.len(),
+                    code: 0,
+                });
+            }
+            self.inner.read_at(offset, buf)
+        }
+
+        fn sector_size(&self) -> u32 {
+            self.inner.sector_size()
+        }
+
+        fn total_size(&self) -> u64 {
+            self.inner.total_size()
+        }
+
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+    }
+
+    /// Регрессия (P0-4): один сбойный сектор в кластере не должен давать
+    /// ложный успех — файл помечается повреждённым, сектор — нулями.
+    #[test]
+    fn single_bad_sector_marks_file_damaged() {
+        let (base, img_path, device, mut volume, out) = recovery_fixture("bad_sector");
+        fs::create_dir_all(&out).expect("out");
+
+        // Сбойный сектор: второй сектор кластера 11 (цепочка partial.bin 10 → 11).
+        let cluster11 = volume.cluster_offset(11).expect("смещение кластера 11");
+        let mut faulty = FaultyDevice::new(device);
+        faulty.dead.push((cluster11 + 512, cluster11 + 1024));
+
+        // partial.bin: цепочка 10 → 11 по FAT, 8192 байт.
+        let node = FileNode {
+            name: "partial.bin".to_string(),
+            attributes: 0x20,
+            deleted: true,
+            first_cluster: 10,
+            data_length: crate::testimg::CLUSTER_SIZE as u64 * 2,
+            no_fat_chain: false,
+            is_directory: false,
+            parent: None,
+            children: Vec::new(),
+            index: 0,
+            status: crate::vfs::RecoveryStatus::PartiallyOverwritten,
+        };
+
+        let mut used = HashSet::new();
+        let result = RecoveryEngine::new(&mut faulty, &mut volume).recover_node(
+            &node,
+            &img_path.display().to_string(),
+            "/partial.bin",
+            &out,
+            &mut used,
+        );
+
+        assert!(result.is_success(), "{:?}", result.failure);
+        assert!(
+            result.damaged,
+            "один сбойный сектор должен давать damaged == true (ложный успех)"
+        );
+        assert_eq!(result.bytes_written, crate::testimg::CLUSTER_SIZE as u64 * 2);
+
+        let data = fs::read(out.join(&result.target_name)).expect("восстановленный файл");
+        assert_eq!(data.len(), crate::testimg::CLUSTER_SIZE * 2);
+        // Кластер 10 читается целиком.
+        assert!(data[..4096].iter().all(|&b| b == 0xAA), "кластер 10");
+        // Сбойный сектор кластера 11 заменён нулями, соседние сектора читаются.
+        let bad = 4096 + 512;
+        assert!(
+            data[bad..bad + 512].iter().all(|&b| b == 0),
+            "сбойный сектор должен быть нулями"
+        );
+        assert!(
+            data[4096 + 1024..].iter().all(|&b| b == 0xBB),
+            "остальные сектора кластера 11 читаются"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Регрессия (P0-4): после каждого успешного чтения счётчик подряд
+    /// идущих ошибок сбрасывается — единичные сбои не обрывают чтение.
+    #[test]
+    fn successful_read_resets_failure_counter() {
+        let (base, img_path, device, mut volume, out) = recovery_fixture("fail_counter");
+        fs::create_dir_all(&out).expect("out");
+
+        // Кластеры 10, 11, 13 нечитаемы вовсе; кластер 12 читается только
+        // посекторно (блоковое чтение падает); кластер 14 читается нормально.
+        let offset_of = |n: u32| volume.cluster_offset(n).expect("смещение кластера");
+        let dead: Vec<(u64, u64)> = [10u32, 11, 13]
+            .map(|n| {
+                let start = offset_of(n);
+                (start, start + crate::testimg::CLUSTER_SIZE as u64)
+            })
+            .to_vec();
+        let flaky_start = offset_of(12);
+
+        let mut faulty = FaultyDevice::new(device);
+        faulty.dead = dead;
+        faulty
+            .block_only
+            .push((flaky_start, flaky_start + crate::testimg::CLUSTER_SIZE as u64));
+
+        // Файл из 5 кластеров 10..15 (NoFatChain).
+        let node = FileNode {
+            name: "big.bin".to_string(),
+            attributes: 0x20,
+            deleted: true,
+            first_cluster: 10,
+            data_length: crate::testimg::CLUSTER_SIZE as u64 * 5,
+            no_fat_chain: true,
+            is_directory: false,
+            parent: None,
+            children: Vec::new(),
+            index: 0,
+            status: crate::vfs::RecoveryStatus::PartiallyOverwritten,
+        };
+
+        let mut used = HashSet::new();
+        let result = RecoveryEngine::new(&mut faulty, &mut volume).recover_node(
+            &node,
+            &img_path.display().to_string(),
+            "/big.bin",
+            &out,
+            &mut used,
+        );
+
+        // Без сброса счётчика чтение прервалось бы ошибкой на кластере 13
+        // (ошибки 10, 11 + успех 12 не обнуляли бы счётчик).
+        assert!(
+            result.is_success(),
+            "счётчик ошибок не должен обрывать чтение: {:?}",
+            result.failure
+        );
+        assert_eq!(
+            result.bytes_written,
+            crate::testimg::CLUSTER_SIZE as u64 * 5,
+            "все 5 кластеров должны быть записаны"
+        );
+        assert!(result.damaged, "нечитаемые кластеры дают damaged");
+
+        let data = fs::read(out.join(&result.target_name)).expect("восстановленный файл");
+        let cs = crate::testimg::CLUSTER_SIZE;
+        // Нечитаемые кластеры — нули.
+        assert!(data[..cs * 2].iter().all(|&b| b == 0), "кластеры 10 и 11 — нули");
+        assert!(
+            data[cs * 3..cs * 4].iter().all(|&b| b == 0),
+            "кластер 13 — нули"
+        );
+        // Кластер 12 прочитан посекторно (реальное содержимое).
+        assert!(
+            data[cs * 2..].starts_with(b"orphaned chain data"),
+            "кластер 12 содержит реальные данные"
+        );
+        // Кластер 14 прочитан целиком (сигнатура PNG в начале кластера).
+        let png = crate::testimg::fake_png();
+        assert!(
+            data[cs * 4..].starts_with(&png),
+            "кластер 14 содержит данные PNG"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
