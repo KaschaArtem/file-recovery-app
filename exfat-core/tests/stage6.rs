@@ -302,6 +302,70 @@ fn carve_finds_signature_in_100th_free_cluster() {
     std::fs::remove_file(&path).ok();
 }
 
+/// P1-8: допустимый диапазон кластеров — `2..=cluster_count + 1`:
+/// файл в последнем кластере кластерной кучи должен находиться.
+#[test]
+fn carve_finds_file_in_last_cluster_of_heap() {
+    let layout = Layout::default();
+    let mut img = layout.build();
+    let last = layout.cluster_count + 1;
+
+    let png = testimg::fake_png();
+    let off = layout.cluster_offset(last).expect("смещение последнего кластера") as usize;
+    img[off..off + png.len()].copy_from_slice(&png);
+
+    let (path, mut device, volume) = open_image(&img, "carve_last.img");
+    let report = carve_free_space(&mut device, &volume, &mut |_, _| {}).expect("карвинг");
+
+    let found = report
+        .files
+        .iter()
+        .find(|f| f.first_cluster == last)
+        .unwrap_or_else(|| {
+            panic!("файл в последнем кластере {last} не найден: {:?}", report.files)
+        });
+    assert_eq!(found.kind, CarveKind::Png);
+    assert!(!found.truncated);
+
+    std::fs::remove_file(&path).ok();
+}
+
+/// P1-8: файл, упирающийся в край кучи, в допустимом диапазоне —
+/// проверка границ в `carve_into` не отбрасывает его как несуществующий.
+#[test]
+fn carved_file_at_heap_edge_is_intact() {
+    let layout = Layout::default();
+    let mut img = layout.build();
+    // PNG в предпоследнем кластере: first + span = cluster_count + 1.
+    let target = layout.cluster_count;
+
+    let png = testimg::fake_png();
+    let off = layout.cluster_offset(target).expect("смещение кластера") as usize;
+    img[off..off + png.len()].copy_from_slice(&png);
+
+    let (path, mut device, mut volume) = open_image(&img, "carve_edge.img");
+    let mut fs = VirtualFileSystem::build(&mut volume, &mut device).expect("VFS");
+    fs.carve_into(&mut device, &volume, &mut |_, _| {})
+        .expect("carve_into");
+
+    let carved = fs
+        .nodes
+        .iter()
+        .find(|n| n.is_directory && n.name == CARVED_FILES_DIR)
+        .expect("$CarvedFiles");
+    let node = fs
+        .children_of(carved.index)
+        .find(|n| n.first_cluster == target)
+        .unwrap_or_else(|| panic!("карвинг-файл в кластере {target} не найден"));
+    assert_eq!(
+        node.status,
+        exfat_core::vfs::RecoveryStatus::Intact,
+        "край кучи — валидный диапазон, файл цел"
+    );
+
+    std::fs::remove_file(&path).ok();
+}
+
 /// P0-5: файл, пересекающий границу пачки (64 кластера), дочитывается
 /// по свободным кластерам до маркера конца.
 #[test]

@@ -16,6 +16,8 @@ pub struct AllocationBitmap {
     data: Vec<u8>,
     /// Первый кластер карты (из записи 0x81 корневого каталога).
     pub first_cluster: u32,
+    /// Число кластеров тома: допустимый диапазон `2..=cluster_count + 1` (P1-8).
+    cluster_count: u32,
 }
 
 impl AllocationBitmap {
@@ -46,19 +48,32 @@ impl AllocationBitmap {
         let mut data = vec![0u8; data_length as usize];
         device.read_exact_at(offset, &mut data)?;
 
-        Ok(AllocationBitmap { data, first_cluster })
+        Ok(AllocationBitmap {
+            data,
+            first_cluster,
+            cluster_count: boot.cluster_count,
+        })
+    }
+
+    /// Допустимый диапазон кластеров тома: `2..=cluster_count + 1` (P1-8).
+    fn in_range(&self, cluster: u32) -> bool {
+        (2..=self.cluster_count.saturating_add(1)).contains(&cluster)
     }
 
     /// Состояние кластера: `true` — занят (бит установлен).
     ///
     /// Кластеры 0 и 1 зарезервированы и картой не покрываются — считаются
-    /// занятыми. Кластеры вне диапазона карты считаются свободными
-    /// (данных нет).
+    /// занятыми. Кластер вне диапазона `2..=cluster_count + 1` не
+    /// существует — считается не занятым (см. [`Self::is_free`]).
     pub fn is_allocated(&self, cluster: u32) -> bool {
-        // Бит N карты = кластер N + 2 (см. модульную документацию).
-        let Some(idx) = (cluster as usize).checked_sub(2) else {
+        if cluster < 2 {
             return true; // зарезервированные кластеры 0/1
-        };
+        }
+        if !self.in_range(cluster) {
+            return false; // вне кластерной кучи — не существует
+        }
+        // Бит N карты = кластер N + 2 (см. модульную документацию).
+        let idx = (cluster - 2) as usize;
         match self.data.get(idx / 8) {
             Some(byte) => byte & (1u8 << (idx % 8)) != 0,
             None => false,
@@ -66,7 +81,14 @@ impl AllocationBitmap {
     }
 
     /// Кластер свободен (подходит для оценки «файл не перезаписан»).
+    ///
+    /// Кластер вне диапазона `2..=cluster_count + 1` не свободен и не
+    /// занят: утверждение «данные не тронуты» неприменимо к
+    /// несуществующему кластеру (P1-8).
     pub fn is_free(&self, cluster: u32) -> bool {
+        if !self.in_range(cluster) {
+            return false;
+        }
         !self.is_allocated(cluster)
     }
 
@@ -102,6 +124,7 @@ mod tests {
         let bitmap = AllocationBitmap {
             data,
             first_cluster: 2,
+            cluster_count: 16,
         };
         assert!(bitmap.is_allocated(2));
         assert!(bitmap.is_allocated(10));
@@ -109,8 +132,11 @@ mod tests {
         // Зарезервированные кластеры 0/1 картой не покрываются.
         assert!(bitmap.is_allocated(0));
         assert!(bitmap.is_allocated(1));
-        // Вне диапазона — свободен.
-        assert!(bitmap.is_free(1000));
+        // Вне допустимого диапазона 2..=cluster_count + 1 — не свободен:
+        // «свободен» означает «данные не тронуты», а несуществующего
+        // кластера это утверждение не поддерживает (P1-8).
+        assert!(!bitmap.is_free(1000));
+        assert!(!bitmap.is_free(18), "cluster_count = 16 → последний кластер 17");
         assert!(bitmap.all_free(&[3, 4, 5]));
         assert!(!bitmap.all_free(&[3, 10]));
     }
@@ -121,6 +147,7 @@ mod tests {
         let bitmap = AllocationBitmap {
             data: vec![0b0000_0100, 0b0000_0000], // бит 2 → кластер 4
             first_cluster: 2,
+            cluster_count: 16,
         };
         assert!(bitmap.is_allocated(4));
         assert!(bitmap.is_free(6));

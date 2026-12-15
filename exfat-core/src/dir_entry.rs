@@ -117,6 +117,10 @@ pub struct FileNode {
 impl FileNode {
     /// Цепочка кластеров файла: по FAT либо последовательно от `first_cluster`.
     ///
+    /// `cluster_count` — число кластеров тома: допустимый диапазон
+    /// `2..=cluster_count + 1`; кластеры вне его не включаются в цепочку
+    /// и не читаются с диска (P1-8).
+    ///
     /// Возвращает `(кластеры, полная_длина_цепочки_считалась)`.
     pub fn cluster_chain(
         &self,
@@ -124,21 +128,35 @@ impl FileNode {
         fat: &mut FatTable,
         cluster_size: u64,
         max_clusters: usize,
+        cluster_count: u32,
     ) -> IoResult<Vec<u32>> {
         if self.first_cluster < 2 || self.data_length == 0 {
             return Ok(Vec::new());
         }
+        // P1-8: последний кластер кластерной кучи (2..=cluster_count + 1).
+        let last_valid = cluster_count.saturating_add(1);
+        if self.first_cluster > last_valid {
+            return Ok(Vec::new()); // первый кластер за границей кучи
+        }
         let needed = self.data_length.div_ceil(cluster_size.max(1)) as usize;
-        let limit = needed.min(max_clusters);
+        // P1-8: сколько кластеров ни требовало DataLength, цепочка не
+        // выходит за границы кучи — без переполнения u32.
+        let by_heap = (u64::from(last_valid - self.first_cluster) + 1) as usize;
+        let limit = needed.min(max_clusters).min(by_heap);
 
         if self.no_fat_chain {
-            // Данные лежат последовательно: считаем кластеры подряд.
+            // Данные лежат последовательно: first_cluster + i ≤ last_valid.
             return Ok((0..limit as u32)
                 .map(|i| self.first_cluster + i)
                 .collect());
         }
         // Чтение по цепочке FAT (фрагментированные/активные файлы).
-        fat.chain(device, self.first_cluster, limit.max(1))
+        // Первое звено за границей кучи цепочку обрывает (P1-8).
+        let chain = fat.chain(device, self.first_cluster, limit.max(1))?;
+        Ok(chain
+            .into_iter()
+            .take_while(|&c| c <= last_valid)
+            .collect())
     }
 }
 
@@ -511,5 +529,122 @@ mod tests {
         // Заглушка пустого имени не должна попадать в имя файла как есть.
         assert_eq!(sanitize_file_name("<no name>"), "_no name_");
         assert_ne!(sanitize_file_name("<no name>"), "<no name>");
+    }
+
+    /// Устройство-заглушка: данные лежат в памяти (для чтения FAT).
+    struct MemDevice {
+        data: Vec<u8>,
+    }
+
+    impl BlockDevice for MemDevice {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> IoResult<usize> {
+            if offset >= self.data.len() as u64 {
+                return Ok(0);
+            }
+            let start = offset as usize;
+            let n = buf.len().min(self.data.len() - start);
+            buf[..n].copy_from_slice(&self.data[start..start + n]);
+            Ok(n)
+        }
+
+        fn sector_size(&self) -> u32 {
+            512
+        }
+
+        fn total_size(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn name(&self) -> &str {
+            "mem"
+        }
+    }
+
+    /// Геометрия для тестов: FAT на секторе 24, длиной 1 сектор (128 записей).
+    fn test_boot(cluster_count: u32) -> crate::boot::BootSector {
+        crate::boot::BootSector {
+            partition_offset: 0,
+            volume_length: 1000,
+            fat_offset: 24,
+            fat_length: 1,
+            cluster_heap_offset: 25,
+            cluster_count,
+            first_cluster_of_root_directory: 4,
+            volume_serial_number: 0,
+            file_system_revision: 0x0100,
+            volume_flags: 0,
+            bytes_per_sector_shift: 9,
+            sectors_per_cluster_shift: 3,
+            number_of_fats: 1,
+            percent_in_use: 0xFF,
+            base_sector: 0,
+        }
+    }
+
+    fn file_node(first_cluster: u32, data_length: u64, no_fat_chain: bool) -> FileNode {
+        FileNode {
+            name: "f.bin".to_string(),
+            attributes: attrs::ARCHIVE,
+            deleted: true,
+            first_cluster,
+            data_length,
+            no_fat_chain,
+            is_directory: false,
+            parent: None,
+            children: Vec::new(),
+            index: 0,
+            status: crate::vfs::RecoveryStatus::Unknown,
+        }
+    }
+
+    /// P1-8: NoFatChain-цепочка не выходит за границы кластерной кучи —
+    /// файл из 20 кластеров упирается в последний кластер тома.
+    #[test]
+    fn cluster_chain_stays_inside_cluster_heap() {
+        let mut fat = FatTable::new(&test_boot(100)).expect("FAT");
+        let mut device = MemDevice {
+            data: vec![0u8; 25 * 512],
+        };
+        // Кластеры тома: 2..=101 (cluster_count = 100).
+        let node = file_node(95, 20 * 4096, true);
+        let chain = node
+            .cluster_chain(&mut device, &mut fat, 4096, usize::MAX, 100)
+            .expect("цепочка");
+        assert_eq!(chain, (95..=101).collect::<Vec<u32>>());
+    }
+
+    /// P1-8: NoFatChain-цепочка не переполняет u32 — кластер за границей
+    /// кучи просто не включается (раньше `first_cluster + i` переполнялся).
+    #[test]
+    fn cluster_chain_does_not_wrap_u32() {
+        let mut fat = FatTable::new(&test_boot(100)).expect("FAT");
+        let mut device = MemDevice {
+            data: vec![0u8; 25 * 512],
+        };
+        let node = file_node(u32::MAX - 1, 3 * 4096, true);
+        let chain = node
+            .cluster_chain(&mut device, &mut fat, 4096, usize::MAX, 100)
+            .expect("цепочка");
+        assert!(
+            chain.is_empty(),
+            "кластер за кучей не должен попадать в цепочку: {chain:?}"
+        );
+    }
+
+    /// P1-8: FAT-цепочка обрывается первым кластером за границей кучи.
+    #[test]
+    fn fat_chain_stops_at_heap_edge() {
+        let mut fat = FatTable::new(&test_boot(100)).expect("FAT");
+        let mut data = vec![0u8; 25 * 512];
+        // FAT[5] = 105: за границей кучи (последний кластер — 101).
+        let at = 24 * 512 + 5 * 4;
+        data[at..at + 4].copy_from_slice(&105u32.to_le_bytes());
+        let mut device = MemDevice { data };
+
+        let node = file_node(5, 2 * 4096, false);
+        let chain = node
+            .cluster_chain(&mut device, &mut fat, 4096, usize::MAX, 100)
+            .expect("цепочка");
+        assert_eq!(chain, vec![5], "кластер 105 за границей кучи");
     }
 }

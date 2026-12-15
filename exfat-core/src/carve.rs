@@ -161,10 +161,12 @@ pub fn carve_free_space_limited(
     if cluster_count < 3 {
         return Ok(CarveReport::default());
     }
+    // P1-8: валидный диапазон кластеров `2..=cluster_count + 1`.
+    let last_cluster = u64::from(cluster_count) + 1;
 
     // Считаем свободные кластеры для отображения прогресса.
     let mut total_free = 0u64;
-    for c in 2..cluster_count {
+    for c in 2..=cluster_count.saturating_add(1) {
         if volume.bitmap.is_free(c) {
             total_free += 1;
         }
@@ -175,7 +177,7 @@ pub fn carve_free_space_limited(
     let mut last_progress = std::time::Instant::now();
 
     let mut cluster = 2u32;
-    'runs: while cluster < cluster_count && report.files.len() < MAX_CARVED_FILES {
+    'runs: while u64::from(cluster) <= last_cluster && report.files.len() < MAX_CARVED_FILES {
         // Пропуск выделенных кластеров.
         if !volume.bitmap.is_free(cluster) {
             cluster += 1;
@@ -185,7 +187,7 @@ pub fn carve_free_space_limited(
         // Границы свободного прогона.
         let run_start = cluster;
         let mut run_end = cluster;
-        while run_end < cluster_count && volume.bitmap.is_free(run_end) {
+        while u64::from(run_end) <= last_cluster && volume.bitmap.is_free(run_end) {
             run_end += 1;
         }
 
@@ -244,12 +246,13 @@ pub fn carve_free_space_limited(
                     // кластеры до маркера конца или MAX_CARVE_CLUSTERS.
                     let mut tail: Vec<u8> = Vec::new();
                     let mut searched = 0usize;
-                    let mut ext = start_cluster + length.div_ceil(cluster_size) as u32;
+                    let mut ext = start_cluster.saturating_add(length.div_ceil(cluster_size) as u32);
                     let file_limit = MAX_CARVE_CLUSTERS * cluster_size;
                     loop {
                         if length + tail.len() >= file_limit
                             || report.bytes_scanned >= max_scan_bytes
-                            || ext >= cluster_count
+                            // P1-8: дочитывание не выходит за край кучи.
+                            || u64::from(ext) > last_cluster
                             || !volume.bitmap.is_free(ext)
                         {
                             break;

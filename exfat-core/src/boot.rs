@@ -246,7 +246,8 @@ impl BootSector {
     /// (cluster - 2) * ClusterSize` — абсолютное смещение с учётом того,
     /// что том может находиться внутри раздела MBR.
     pub fn cluster_offset(&self, cluster: u32) -> Option<u64> {
-        if cluster < 2 {
+        // P1-8: допустимый диапазон кластерной кучи — 2..=cluster_count + 1.
+        if cluster < 2 || cluster > self.cluster_count.saturating_add(1) {
             return None;
         }
         let sector_size = self.bytes_per_sector() as u64;
@@ -378,6 +379,10 @@ mod tests {
         // кластер 0/1 не существуют
         assert_eq!(boot.cluster_offset(0), None);
         assert_eq!(boot.cluster_offset(1), None);
+        // P1-8: последний кластер кучи — cluster_count + 1 = 10001;
+        // за границей кучи смещения нет (10001 - 2) * 4096 + 63488.
+        assert_eq!(boot.cluster_offset(10_001), Some(41_019_392));
+        assert_eq!(boot.cluster_offset(10_002), None);
         assert_eq!(boot.fat_offset_bytes(), 24 * 512);
     }
 

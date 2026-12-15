@@ -152,7 +152,13 @@ impl VirtualFileSystem {
         for i in 0..nodes_count {
             let chain = match fs.nodes.get(i) {
                 Some(node) if node.first_cluster >= 2 && !node.is_directory => node
-                    .cluster_chain(device, &mut volume.fat, cluster_size, MAX_CHAIN)
+                    .cluster_chain(
+                        device,
+                        &mut volume.fat,
+                        cluster_size,
+                        MAX_CHAIN,
+                        volume.boot.cluster_count,
+                    )
                     .unwrap_or_default(),
                 _ => Vec::new(),
             };
@@ -257,14 +263,16 @@ impl VirtualFileSystem {
 
             // Оценка: карвинг читает только свободные кластеры, но длина
             // может выйти за границы кластерного пространства тома.
+            // P1-8: валидный диапазон `2..=cluster_count + 1` — файл,
+            // упирающийся в край кучи, существует и оценивается.
             let span = file.data_length.div_ceil(cluster_size);
             let in_range = file.first_cluster >= 2
-                && (file.first_cluster as u64 + span) <= cluster_count as u64;
+                && (u64::from(file.first_cluster) + span) <= u64::from(cluster_count) + 2;
             let status = if !in_range {
                 RecoveryStatus::Unknown
             } else {
-                let all_free = (0..span as u32)
-                    .all(|i| volume.bitmap.is_free(file.first_cluster + i));
+                let all_free = (0..span)
+                    .all(|i| volume.bitmap.is_free((u64::from(file.first_cluster) + i) as u32));
                 if all_free {
                     RecoveryStatus::Intact
                 } else {
@@ -342,16 +350,22 @@ impl VirtualFileSystem {
         } else if no_fat_chain {
             // NoFatChain-каталог: кластеры лежат подряд от `first_cluster`,
             // их FAT-записи нулевые — чтение по FAT теряет всё начиная со
-            // второго кластера. Число кластеров — по DataLength каталога.
+            // второго кластера. Число кластеров — по DataLength каталога,
+            // но не дальше границы кластерной кучи `2..=cluster_count + 1`
+            // (P1-8: чтение за кучу недопустимо).
+            let start = cluster as u64;
+            let last_valid = u64::from(volume.boot.cluster_count.saturating_add(1));
+            let available = if start <= last_valid {
+                last_valid - start + 1
+            } else {
+                0
+            };
             let count = data_length
                 .div_ceil(cluster_size.max(1))
                 .max(1)
-                .min(volume.boot.cluster_count as u64);
-            let start = cluster as u64;
+                .min(available);
             (0..count)
-                .map(|i| start + i)
-                .take_while(|&c| c <= u32::MAX as u64)
-                .map(|c| c as u32)
+                .map(|i| (start + i) as u32)
                 .collect()
         } else {
             Self::fat_chain(volume, device, cluster)
@@ -460,7 +474,13 @@ impl VirtualFileSystem {
             return RecoveryStatus::Intact;
         }
 
-        let chain = match node.cluster_chain(device, &mut volume.fat, cluster_size, MAX_CHAIN) {
+        let chain = match node.cluster_chain(
+            device,
+            &mut volume.fat,
+            cluster_size,
+            MAX_CHAIN,
+            volume.boot.cluster_count,
+        ) {
             Ok(chain) if !chain.is_empty() => chain,
             _ => return RecoveryStatus::Unknown,
         };
@@ -496,7 +516,7 @@ impl VirtualFileSystem {
         let mut lost: Vec<u32> = Vec::new();
         let mut seen: HashSet<u32> = HashSet::new();
 
-        for cluster in 2..cluster_count {
+        for cluster in 2..=cluster_count.saturating_add(1) {
             if occupied.contains(&cluster) || seen.contains(&cluster) {
                 continue;
             }

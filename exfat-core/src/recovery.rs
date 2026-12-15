@@ -313,6 +313,7 @@ impl<'a> RecoveryEngine<'a> {
             &mut self.volume.fat,
             self.volume.cluster_size,
             MAX_CHAIN,
+            self.volume.boot.cluster_count,
         )
     }
 
