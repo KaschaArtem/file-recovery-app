@@ -282,7 +282,9 @@ impl Layout {
     /// │   └── deep2.txt    (активный, кластер 18)
     /// ├── deleted.docx     (удалённый, кластер 6 — свободен → Intact)
     /// ├── gone.txt         (удалённый, кластер 9 — занят → Overwritten)
-    /// └── partial.bin      (удалённый, цепочка 10→11 — частично занят → Partial)
+    /// ├── partial.bin      (удалённый, цепочка 10→11 — частично занят → Partial)
+    /// └── старый🎵.txt     (удалённый, кластер 19 — свободен → Intact;
+    ///                       имя с эмодзи = суррогатная пара UTF-16)
     /// ```
     fn build_root_entries(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -357,6 +359,17 @@ impl Layout {
         mark_deleted(&mut partial);
         out.extend_from_slice(&partial);
 
+        // Имя с эмодзи: символ вне BMP (U+1F3B5) кодируется суррогатной
+        // парой из двух UTF-16 единиц — имя должно собраться целиком.
+        // Кластер 19 свободен в bitmap → файл восстанавливается (Intact).
+        let mut emoji = file_entry_set(
+            "старый🎵.txt",
+            0x20,
+            Some((19u32, EMOJI_CONTENT.len() as u64)),
+        );
+        mark_deleted(&mut emoji);
+        out.extend_from_slice(&emoji);
+
         out
     }
 
@@ -405,6 +418,8 @@ impl Layout {
 const DEEP1_CONTENT: &[u8] = b"Deep file number one.";
 /// Данные `deep2.txt` (кластер 18, запись — во втором кластере каталога).
 const DEEP2_CONTENT: &[u8] = b"Deep file number two.";
+/// Данные удалённого файла с эмодзи в имени (кластер 19, свободен в bitmap).
+const EMOJI_CONTENT: &[u8] = b"Emoji name survived the delete.";
 
 /// Данные кластеров файлов тестового образа.
 pub fn file_payloads(_layout: &Layout) -> Vec<(u32, Vec<u8>)> {
@@ -425,6 +440,8 @@ pub fn file_payloads(_layout: &Layout) -> Vec<(u32, Vec<u8>)> {
         // Данные файлов каталога multi (записи — во втором кластере каталога).
         (17, DEEP1_CONTENT.to_vec()),
         (18, DEEP2_CONTENT.to_vec()),
+        // Удалённый файл с эмодзи в имени: кластер 19 свободен в Bitmap.
+        (19, EMOJI_CONTENT.to_vec()),
         // Кластеры 13 и 14 свободны в Bitmap, но содержат сигнатуры форматов —
         // кандидаты для Raw Carving (этап 6).
         (13, fake_jpeg()),

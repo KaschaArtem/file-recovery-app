@@ -547,3 +547,26 @@ fn checksum_mismatch_warns_but_keeps_file() {
 
     std::fs::remove_file(&path).ok();
 }
+
+/// P1-17: имя с эмодзи (символ вне BMP — суррогатная пара UTF-16)
+/// в удалённой записи собирается из File Name Entries целиком и
+/// файл находится в дереве.
+#[test]
+fn parses_emoji_name_of_deleted_file() {
+    let (path, fs) = build_fs("emoji.img");
+
+    let node = fs
+        .all_files()
+        .find(|n| n.name == "старый🎵.txt")
+        .expect("файл с эмодзи в имени должен найтись в дереве");
+    assert!(node.deleted, "запись должна быть удалённой");
+    // Кластер 19 свободен в bitmap — данные не тронуты.
+    assert_eq!(
+        node.status,
+        RecoveryStatus::Intact,
+        "удалённый файл со свободным кластером восстановим целиком"
+    );
+    assert_eq!(node.data_length, 31, "EMOJI_CONTENT = 31 байт");
+
+    std::fs::remove_file(&path).ok();
+}
