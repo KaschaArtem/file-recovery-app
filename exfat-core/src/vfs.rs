@@ -415,6 +415,11 @@ impl VirtualFileSystem {
                 return Ok(());
             }
         };
+        // P1-16: проверка набора записей (EntrySetChecksum, SecondaryCount) —
+        // несовпадение пишется в warnings, файл не отбрасывается.
+        for message in dir_entry::verify_entry_sets(&raw) {
+            self.warn(format!("каталог (кластер {cluster}): {message}"));
+        }
         let entries = dir_entry::parse_entries(&raw);
 
         progress(self.snapshot_progress(cluster));

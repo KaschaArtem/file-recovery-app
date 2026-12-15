@@ -316,6 +316,90 @@ pub fn parse_entries(raw: &[u8]) -> Vec<FileNode> {
     out
 }
 
+/// Проверить наборы записей каталога: EntrySetChecksum и SecondaryCount.
+///
+/// Несовпадение не отбрасывает файл — возвращается предупреждение,
+/// которое вызывающий код пишет в `warnings` (P1-16): повреждённая
+/// контрольная сумма отменяет только доверие к набору, а не само
+/// восстановление данных.
+///
+/// Контрольная сумма считается по байтам набора, пропуская поле Checksum
+/// (байты 2..4 File Entry). Перед расчётом старший бит типа каждой
+/// записи выставляется: в активном наборе он и так установлен, а Windows
+/// при удалении файла сбрасывает бит, не пересчитывая сумму — проверено
+/// на дампе тома с файлами, удалёнными Windows (4 из 4 наборов сходятся
+/// только с возвращённым битом 0x80).
+pub fn verify_entry_sets(raw: &[u8]) -> Vec<String> {
+    let chunks = raw.as_chunks::<ENTRY_SIZE>().0;
+    let mut out = Vec::new();
+
+    for (i, entry) in chunks.iter().enumerate() {
+        if entry[0] & 0x7F != entry_type::FILE {
+            continue;
+        }
+        let sec = entry[1] as usize;
+        let end = i + 1 + sec;
+        let offset = i * ENTRY_SIZE;
+
+        // SecondaryCount рисует набор из File + Stream + имён: если записей
+        // не хватает (набор обрезан) — это уже несовпадение.
+        if sec < 1 || end > chunks.len() {
+            out.push(format!(
+                "набор записей (смещение {offset}): SecondaryCount={sec}, \
+                 записей в каталоге после File Entry — {}",
+                chunks.len().saturating_sub(i + 1)
+            ));
+            continue;
+        }
+        // Типы вторичных записей: первая — Stream Extension, остальные —
+        // File Name. Иначе набор поглощает чужие записи.
+        let types_ok = chunks[i + 1][0] & 0x7F == entry_type::STREAM
+            && chunks[i + 2..end]
+                .iter()
+                .all(|e| e[0] & 0x7F == entry_type::NAME);
+        if !types_ok {
+            out.push(format!(
+                "набор записей (смещение {offset}): SecondaryCount={sec} \
+                 не совпадает с типами вторичных записей"
+            ));
+            continue;
+        }
+
+        let set = &raw[offset..end * ENTRY_SIZE];
+        let stored = u16::from_le_bytes([entry[2], entry[3]]);
+        let computed = verify_checksum(set);
+        if stored != computed {
+            out.push(format!(
+                "набор записей (смещение {offset}): EntrySetChecksum не сходится \
+                 (на диске {stored}, расчёт {computed})"
+            ));
+        }
+    }
+    out
+}
+
+/// Контрольная сумма набора записей для проверки (спецификация exFAT).
+///
+/// Поле Checksum (байты 2..4 File Entry) в расчёт не входит. Старший бит
+/// типа каждой записи (байты 0, 32, 64, …) перед расчётом выставляется —
+/// см. doc у [`verify_entry_sets`].
+fn verify_checksum(set: &[u8]) -> u16 {
+    let mut sum: u16 = 0;
+    for (i, byte) in set.iter().enumerate() {
+        if i == 2 || i == 3 {
+            continue;
+        }
+        let byte = if i % ENTRY_SIZE == 0 {
+            *byte | 0x80
+        } else {
+            *byte
+        };
+        sum = sum.rotate_right(1);
+        sum = sum.wrapping_add(byte as u16);
+    }
+    sum
+}
+
 impl PendingFile {
     fn into_node(self) -> FileNode {
         let is_directory = self.attributes & attrs::DIRECTORY != 0;
@@ -585,6 +669,115 @@ mod tests {
         let mut partial = vec![0u8; 32];
         partial[0] = 0x85;
         assert!(parse_entries(&partial).is_empty());
+        // И проверка наборов на мусоре не паникует.
+        let _ = verify_entry_sets(&garbage);
+        let _ = verify_entry_sets(&partial);
+        let _ = verify_entry_sets(&[]);
+    }
+
+    /// Активный набор с правильной контрольной суммой. Алгоритм берётся
+    /// из `testimg` — независимая от производственного проверяльщика
+    /// реализация, записывающая сумму в поле Checksum.
+    fn with_checksum(mut set: Vec<u8>) -> Vec<u8> {
+        let sum = crate::testimg::entry_set_checksum(&set);
+        set[2..4].copy_from_slice(&sum.to_le_bytes());
+        set
+    }
+
+    /// Копия набора со старшим битом типа каждой записи, возвращённым.
+    /// Так выглядит набор «до удаления»: Windows сбрасывает бит 0x80,
+    /// не пересчитывая EntrySetChecksum.
+    fn restore_in_use_bits(set: &[u8]) -> Vec<u8> {
+        let mut out = set.to_vec();
+        for entry in out.chunks_mut(32) {
+            if let Some(first) = entry.first_mut() {
+                *first |= 0x80;
+            }
+        }
+        out
+    }
+
+    /// P1-16: несовпадение EntrySetChecksum — предупреждение,
+    /// файл НЕ отбрасывается.
+    #[test]
+    fn warns_on_checksum_mismatch_but_keeps_file() {
+        let raw = with_checksum(file_set("keep.txt", false, 5, 10, true));
+        let warns = verify_entry_sets(&raw);
+        assert!(
+            warns.is_empty(),
+            "сходящийся набор предупреждать не должен: {warns:?}"
+        );
+
+        // Ломаем байт вне поля Checksum (атрибуты File Entry).
+        let mut broken = raw;
+        broken[4] ^= 0x01;
+        let warns = verify_entry_sets(&broken);
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert!(warns[0].contains("EntrySetChecksum"), "{warns:?}");
+
+        // Файл при несовпадении остаётся в дереве.
+        let nodes = parse_entries(&broken);
+        assert_eq!(
+            nodes.len(),
+            1,
+            "файл не отбрасывается при несовпадении checksum"
+        );
+        assert_eq!(nodes[0].name, "keep.txt");
+    }
+
+    /// P1-16: при удалении Windows сбрасывает бит 0x80 типа записи, не
+    /// пересчитывая EntrySetChecksum — при проверке бит нужно вернуть
+    /// (дамп тома с файлами, удалёнными Windows: 4 из 4 наборов сходятся
+    /// только с возвращённым битом).
+    #[test]
+    fn deleted_set_checksum_is_verified_with_bit_restored() {
+        let mut raw = file_set("old.txt", true, 5, 10, true);
+        // Сумма по записям с битом 0x80 — именно её оставляет Windows.
+        let windows_sum = crate::testimg::entry_set_checksum(&restore_in_use_bits(&raw));
+        raw[2..4].copy_from_slice(&windows_sum.to_le_bytes());
+        let warns = verify_entry_sets(&raw);
+        assert!(
+            warns.is_empty(),
+            "набор, удалённый как Windows, должен сходиться: {warns:?}"
+        );
+
+        // Расчёт «как есть» (после сброса бита) даёт другую сумму: набор
+        // с ней обязан ругаться, иначе проверка ничего не проверяет.
+        let as_is = crate::testimg::entry_set_checksum(&raw);
+        assert_ne!(
+            as_is, windows_sum,
+            "суммы до и после сброса бита должны расходиться"
+        );
+        let mut wrong = raw;
+        wrong[2..4].copy_from_slice(&as_is.to_le_bytes());
+        let warns = verify_entry_sets(&wrong);
+        assert_eq!(
+            warns.len(),
+            1,
+            "сумма, пересчитанная после сброса бита, должна давать предупреждение: {warns:?}"
+        );
+        assert!(warns[0].contains("EntrySetChecksum"), "{warns:?}");
+    }
+
+    /// P1-16: SecondaryCount обязан совпадать с фактическим составом набора.
+    #[test]
+    fn warns_when_secondary_count_does_not_match_set() {
+        // Завышенный SecondaryCount: набор не помещается в каталог.
+        let mut raw = with_checksum(file_set("cut.txt", false, 5, 10, true));
+        raw[1] += 5;
+        let warns = verify_entry_sets(&raw);
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert!(warns[0].contains("SecondaryCount"), "{warns:?}");
+        // Файл не отбрасывается.
+        assert_eq!(parse_entries(&raw).len(), 1);
+
+        // Набор поглощает чужую File Entry: вторичная запись не того типа.
+        let mut two = with_checksum(file_set("a.txt", false, 5, 10, true));
+        two.extend_from_slice(&with_checksum(file_set("b.txt", false, 6, 10, true)));
+        two[1] += 1; // после Stream и Name уже лежит чужая File Entry
+        let warns = verify_entry_sets(&two);
+        assert!(warns.iter().any(|w| w.contains("SecondaryCount")), "{warns:?}");
+        assert_eq!(parse_entries(&two).len(), 2, "оба файла остаются в дереве");
     }
 
     #[test]

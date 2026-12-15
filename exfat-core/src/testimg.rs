@@ -349,6 +349,11 @@ impl Layout {
         let mut partial = file_entry_set("partial.bin", 0x20, Some((10u32, CLUSTER_SIZE as u64 * 2)));
         // Снимаем флаг NoFatChain: цепочка хранится в FAT.
         partial[32 + 1] &= !0x02;
+        // Флаг изменился после расчёта контрольной суммы в file_entry_set —
+        // пересчитываем по байтам «до удаления» (биты 0x80 ещё установлены),
+        // иначе набор на диске не сойдётся (P1-16).
+        let sum = entry_set_checksum(&partial);
+        partial[2..4].copy_from_slice(&sum.to_le_bytes());
         mark_deleted(&mut partial);
         out.extend_from_slice(&partial);
 
@@ -583,19 +588,16 @@ pub fn file_entry_set(name: &str, attributes: u16, content: Option<(u32, u64)>) 
 /// Удалённый вариант набора записей: старший бит типа сброшен
 /// (0x85 -> 0x05, 0xC0 -> 0x40, 0xC1 -> 0x41).
 ///
-/// После смены типов контрольная сумма набора пересчитывается: она
-/// покрывает все байты записей, включая тип, поэтому счёт, сделанный до
-/// перевода в «удалённые» типы, на диске не сходился.
+/// Контрольная сумма при этом НЕ пересчитывается: Windows при удалении
+/// файла сбрасывает бит, не трогая EntrySetChecksum — проверено на дампе
+/// реального тома (4 из 4 удалённых наборов сходятся только с возвратом
+/// бита 0x80). Сумма, посчитанная в [`file_entry_set`] до сброса бита,
+/// и есть та, что останется на диске.
 pub fn mark_deleted(set: &mut [u8]) {
     for entry in set.chunks_mut(32) {
         if let Some(first) = entry.first_mut() {
             *first &= 0x7F;
         }
-    }
-    // Байты 2..4 — само поле Checksum и не участвуют в расчёте.
-    if set.len() >= 4 {
-        let checksum = entry_set_checksum(set);
-        set[2..4].copy_from_slice(&checksum.to_le_bytes());
     }
 }
 
@@ -822,17 +824,36 @@ mod tests {
     }
 
     #[test]
-    fn deleted_set_checksum_matches_final_bytes() {
-        // mark_deleted меняет байты типа записей — checksum обязан
-        // пересчитываться, иначе на диске он не сходится.
+    fn deleted_set_keeps_checksum_computed_before_bit_clear() {
+        // Windows при удалении сбрасывает старший бит типа записи и НЕ
+        // пересчитывает EntrySetChecksum (дамп тома: 4 из 4 удалённых
+        // наборов сходятся только с возвращённым битом 0x80) — mark_deleted
+        // обязан сохранять исходную сумму, посчитанную до сброса бита.
         for name in ["deleted.docx", "gone.txt", "partial.bin"] {
             let mut set = file_entry_set(name, 0x20, Some((9u32, 1024)));
+            let before = u16::from_le_bytes([set[2], set[3]]);
             mark_deleted(&mut set);
             let stored = u16::from_le_bytes([set[2], set[3]]);
+            assert_eq!(stored, before, "mark_deleted не должен менять checksum '{name}'");
+
+            // Сходится именно с возвратом бита 0x80 (так проверяет движок).
+            let mut restored = set.clone();
+            for entry in restored.chunks_mut(32) {
+                if let Some(first) = entry.first_mut() {
+                    *first |= 0x80;
+                }
+            }
             assert_eq!(
                 stored,
+                entry_set_checksum(&restored),
+                "checksum '{name}' должен сходиться с возвратом бита 0x80"
+            );
+            // А расчёт «как есть» (по байтам после сброса) — другой:
+            // именно он и не должен совпадать с тем, что лежит на диске.
+            assert_ne!(
+                stored,
                 entry_set_checksum(&set),
-                "checksum набора '{name}' после mark_deleted не сходится"
+                "расчёт после сброса бита обязан расходиться для '{name}'"
             );
         }
     }

@@ -490,3 +490,60 @@ fn fat_read_error_does_not_abort_tree_build() {
 
     std::fs::remove_file(&path).ok();
 }
+
+/// P1-16: несовпадение EntrySetChecksum набора записей — предупреждение
+/// в `warnings`, файл остаётся в дереве.
+#[test]
+fn checksum_mismatch_warns_but_keeps_file() {
+    let layout = Layout::default();
+    let mut img = layout.build();
+
+    // Портим контрольную сумму набора hello.txt: в корне первая запись
+    // 0x85 — это hello.txt (метка тома, bitmap и up-case идут перед ней).
+    let root_off = layout
+        .cluster_offset(layout.root_cluster)
+        .expect("смещение корня") as usize;
+    let mut patched = false;
+    for e in img[root_off..root_off + 4096].as_chunks_mut::<32>().0 {
+        if e[0] == 0x85 {
+            e[2] ^= 0xFF; // старший байт поля Checksum
+            patched = true;
+            break;
+        }
+    }
+    assert!(patched, "запись hello.txt не найдена в корне");
+
+    let path = {
+        let mut p = std::env::temp_dir();
+        p.push(format!("exfat_stage3_{}_badsum.img", std::process::id()));
+        p
+    };
+    std::fs::write(&path, &img).expect("запись образа");
+
+    let mut device = ImageFileDevice::open(&path).expect("открытие образа");
+    let mut volume = Volume::open(&mut device).expect("открытие тома");
+    let fs = VirtualFileSystem::build(&mut volume, &mut device).expect("построение VFS");
+
+    // Файл не отброшен.
+    let hello = fs
+        .children_of(fs.root)
+        .find(|n| n.name == "hello.txt")
+        .expect("hello.txt не должен отбрасываться из-за checksum");
+    assert!(!hello.deleted);
+
+    // Ровно одно предупреждение о контрольной сумме: остальные наборы
+    // образа (включая удалённые) сходятся.
+    let checksum_warns: Vec<&String> = fs
+        .warnings
+        .iter()
+        .filter(|w| w.contains("EntrySetChecksum"))
+        .collect();
+    assert_eq!(
+        checksum_warns.len(),
+        1,
+        "warnings: {:?}",
+        fs.warnings
+    );
+
+    std::fs::remove_file(&path).ok();
+}
