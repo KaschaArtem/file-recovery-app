@@ -441,6 +441,45 @@ fn carve_continues_after_single_cluster_read_error() {
     std::fs::remove_file(&path).ok();
 }
 
+/// P3-3: OOXML-контейнеры различаются по именам записей ZIP — карвинг
+/// именует файл `.docx`/`.xlsx`, а не `.zip`.
+#[test]
+fn carving_distinguishes_ooxml_containers() {
+    let layout = Layout::default();
+    let mut img = layout.build();
+
+    // Свободные кластеры 21 (docx) и 22 (xlsx): сигнатура PK в обоих.
+    let docx = testimg::fake_ooxml("word/document.xml");
+    let xlsx = testimg::fake_ooxml("xl/workbook.xml");
+    let docx_off = layout.cluster_offset(21).expect("смещение 21") as usize;
+    let xlsx_off = layout.cluster_offset(22).expect("смещение 22") as usize;
+    img[docx_off..docx_off + docx.len()].copy_from_slice(&docx);
+    img[xlsx_off..xlsx_off + xlsx.len()].copy_from_slice(&xlsx);
+
+    let (path, mut device, volume) = open_image(&img, "carve_ooxml.img");
+    let report = carve_free_space(&mut device, &volume, &mut |_, _| {}).expect("карвинг");
+
+    let docx_file = report
+        .files
+        .iter()
+        .find(|f| f.first_cluster == 21)
+        .unwrap_or_else(|| panic!("docx в кластере 21 не найден: {:?}", report.files));
+    assert_eq!(docx_file.kind, CarveKind::Zip);
+    assert!(docx_file.name.ends_with(".docx"), "имя: {}", docx_file.name);
+    assert!(!docx_file.truncated);
+    assert_eq!(docx_file.data_length, docx.len() as u64);
+
+    let xlsx_file = report
+        .files
+        .iter()
+        .find(|f| f.first_cluster == 22)
+        .unwrap_or_else(|| panic!("xlsx в кластере 22 не найден: {:?}", report.files));
+    assert!(xlsx_file.name.ends_with(".xlsx"), "имя: {}", xlsx_file.name);
+    assert_eq!(xlsx_file.data_length, xlsx.len() as u64);
+
+    std::fs::remove_file(&path).ok();
+}
+
 /// P0-5: лимит проверенного объёма сохраняется, и достижение лимита
 /// показывается в отчёте.
 #[test]

@@ -469,6 +469,80 @@ pub fn fake_png() -> Vec<u8> {
     out
 }
 
+/// Мини-ZIP (stored, без сжатия): локальные заголовки, central directory
+/// и EOCD. CRC-32 записей не заполняется — парсер карвинга его не проверяет.
+///
+/// Используется тестами P3-3: различение OOXML-контейнеров (docx/xlsx)
+/// по именам записей архива.
+pub fn fake_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    let mut offsets = Vec::new();
+
+    // Локальные заголовки + данные записей.
+    for (name, data) in entries {
+        offsets.push(out.len() as u32);
+        out.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]); // сигнатура
+        out.extend_from_slice(&20u16.to_le_bytes()); // версия
+        out.extend_from_slice(&0u16.to_le_bytes()); // флаги
+        out.extend_from_slice(&0u16.to_le_bytes()); // метод: stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // время
+        out.extend_from_slice(&0x2115u16.to_le_bytes()); // дата
+        out.extend_from_slice(&0u32.to_le_bytes()); // crc32
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+    }
+
+    // Central directory (46 байт + имя на запись).
+    let cd_offset = out.len() as u32;
+    for ((name, data), offset) in entries.iter().zip(&offsets) {
+        cd.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]); // сигнатура
+        cd.extend_from_slice(&20u16.to_le_bytes()); // версия made by
+        cd.extend_from_slice(&20u16.to_le_bytes()); // версия needed
+        cd.extend_from_slice(&0u16.to_le_bytes()); // флаги
+        cd.extend_from_slice(&0u16.to_le_bytes()); // метод
+        cd.extend_from_slice(&0u16.to_le_bytes()); // время
+        cd.extend_from_slice(&0x2115u16.to_le_bytes()); // дата
+        cd.extend_from_slice(&0u32.to_le_bytes()); // crc32
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes()); // extra
+        cd.extend_from_slice(&0u16.to_le_bytes()); // comment
+        cd.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        cd.extend_from_slice(&0u16.to_le_bytes()); // внутр. атрибуты
+        cd.extend_from_slice(&0u32.to_le_bytes()); // внеш. атрибуты
+        cd.extend_from_slice(&offset.to_le_bytes()); // смещение локального заголовка
+        cd.extend_from_slice(name.as_bytes());
+    }
+    let cd_size = cd.len() as u32;
+    out.extend_from_slice(&cd);
+
+    // End Of Central Directory (22 байта).
+    out.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]); // сигнатура
+    out.extend_from_slice(&0u16.to_le_bytes()); // диск
+    out.extend_from_slice(&0u16.to_le_bytes()); // диск CD
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // длина комментария
+    out
+}
+
+/// Мини-OOXML-контейнер: `[Content_Types].xml` + главная часть документа
+/// (`word/document.xml` для docx, `xl/workbook.xml` для xlsx).
+pub fn fake_ooxml(main_part: &str) -> Vec<u8> {
+    fake_zip(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        (main_part, b"<doc/>"),
+    ])
+}
+
 /// Обернуть raw-образ диска в формат **fixed VHD** (Microsoft VHD Image Format).
 ///
 /// Windows нативно монтирует VHD через Проводник (ПКМ → «Смонтировать»)
