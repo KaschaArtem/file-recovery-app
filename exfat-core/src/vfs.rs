@@ -556,16 +556,37 @@ impl VirtualFileSystem {
             return Ok(());
         }
 
-        // Системные кластеры тоже заняты.
+        // Системные кластеры тоже заняты — целиком, а не только первым
+        // кластером (P1-15): продолжения цепочек bitmap, up-case и корня
+        // иначе выглядят как осиротевшие и попадают в $LostFiles.
         let mut occupied = used.clone();
-        occupied.insert(volume.boot.first_cluster_of_root_directory);
-        occupied.insert(volume.bitmap.first_cluster);
-        occupied.insert(volume.upcase.first_cluster);
+        // P1-13: предупреждение о нечитаемой FAT пишется один раз.
+        let mut fat_warned = false;
+        for start in [
+            volume.boot.first_cluster_of_root_directory,
+            volume.bitmap.first_cluster,
+            volume.upcase.first_cluster,
+        ] {
+            if start < 2 {
+                continue;
+            }
+            occupied.insert(start);
+            if volume.boot.cluster_count == 0 {
+                continue;
+            }
+            match volume.fat.chain(device, start, volume.boot.cluster_count as usize) {
+                Ok(chain) => occupied.extend(chain),
+                Err(e) => {
+                    if !fat_warned {
+                        self.warn(format!("FAT: ошибка чтения системной цепочки {start}: {e}"));
+                        fat_warned = true;
+                    }
+                }
+            }
+        }
 
         let mut lost: Vec<u32> = Vec::new();
         let mut seen: HashSet<u32> = HashSet::new();
-        // P1-13: предупреждение о нечитаемой FAT пишется один раз.
-        let mut fat_warned = false;
 
         for cluster in 2..=cluster_count.saturating_add(1) {
             if occupied.contains(&cluster) || seen.contains(&cluster) {

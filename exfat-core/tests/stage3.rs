@@ -163,6 +163,64 @@ fn short_fat_chain_is_not_intact() {
     std::fs::remove_file(&path).ok();
 }
 
+/// P1-15: полные цепочки системных данных (bitmap, up-case, корень)
+/// считаются занятыми — их кластеры не попадают в `$LostFiles`.
+#[test]
+fn system_chains_not_listed_as_lost_files() {
+    let layout = Layout::default();
+    let img = layout.build();
+    let path = {
+        let mut p = std::env::temp_dir();
+        p.push(format!("exfat_stage3_{}_system_chains.img", std::process::id()));
+        p
+    };
+    std::fs::write(&path, &img).expect("запись образа");
+
+    let mut device = ImageFileDevice::open(&path).expect("открытие образа");
+    let mut volume = Volume::open(&mut device).expect("открытие тома");
+
+    // Делаем bitmap и up-case много-кластерными: FAT[2] = 13 → EOC,
+    // FAT[3] = 14 → EOC. Кластеры 13 и 14 в дереве не заняты.
+    use std::io::{Seek, Write};
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("образ на запись");
+    let fat = volume.boot.fat_offset_bytes();
+    f.seek(std::io::SeekFrom::Start(fat + 2 * 4))
+        .expect("seek FAT[2]");
+    f.write_all(&13u32.to_le_bytes()).expect("FAT[2] = 13");
+    f.seek(std::io::SeekFrom::Start(fat + 13 * 4))
+        .expect("seek FAT[13]");
+    f.write_all(&0xFFFF_FFFFu32.to_le_bytes()).expect("FAT[13] = EOC");
+    f.seek(std::io::SeekFrom::Start(fat + 3 * 4))
+        .expect("seek FAT[3]");
+    f.write_all(&14u32.to_le_bytes()).expect("FAT[3] = 14");
+    f.seek(std::io::SeekFrom::Start(fat + 14 * 4))
+        .expect("seek FAT[14]");
+    f.write_all(&0xFFFF_FFFFu32.to_le_bytes()).expect("FAT[14] = EOC");
+    drop(f);
+
+    let fs = VirtualFileSystem::build(&mut volume, &mut device).expect("построение VFS");
+
+    let lost_index = fs
+        .lost_files
+        .expect("$LostFiles должна существовать (кластер 12)");
+    let lost_clusters: Vec<u32> = fs.children_of(lost_index).map(|n| n.first_cluster).collect();
+    assert!(
+        !lost_clusters.contains(&13),
+        "кластер 13 — продолжение цепочки bitmap, не потерянный: {lost_clusters:?}"
+    );
+    assert!(
+        !lost_clusters.contains(&14),
+        "кластер 14 — продолжение цепочки up-case, не потерянный: {lost_clusters:?}"
+    );
+    // Осиротевшая цепочка образа (кластер 12) по-прежнему находится.
+    assert!(lost_clusters.contains(&12), "кластер 12 потерян: {lost_clusters:?}");
+
+    std::fs::remove_file(&path).ok();
+}
+
 /// P1-10: длина цепочки ограничена `cluster_count`, а не константой
 /// `MAX_CHAIN = 1_000_000`: циклическая FAT в потерянной цепочке не
 /// даёт узел с `data_length` больше всего тома.
