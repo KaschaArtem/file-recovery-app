@@ -314,3 +314,121 @@ fn no_panics_on_garbage_directory() {
 
     std::fs::remove_file(&path).ok();
 }
+
+/// Устройство, возвращающее ошибку чтения в указанных диапазонах байт.
+struct FlakyDevice {
+    inner: ImageFileDevice,
+    /// Диапазоны `[start, end)`, чтение из которых падает.
+    fail: Vec<(u64, u64)>,
+}
+
+impl exfat_core::device::BlockDevice for FlakyDevice {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> exfat_core::error::IoResult<usize> {
+        let end = offset.saturating_add(buf.len() as u64);
+        if self.fail.iter().any(|&(s, e)| offset < e && s < end) {
+            return Err(exfat_core::error::IoError::ReadFailed {
+                offset,
+                requested: buf.len(),
+                code: 5,
+            });
+        }
+        self.inner.read_at(offset, buf)
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+
+    fn total_size(&self) -> u64 {
+        self.inner.total_size()
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+}
+
+/// P1-13: ошибка чтения каталога не обрывает построение дерева — его
+/// содержимое пропускается, в `warnings` попадает предупреждение.
+#[test]
+fn dir_read_error_does_not_abort_tree_build() {
+    let layout = Layout::default();
+    let img = layout.build();
+    let path = {
+        let mut p = std::env::temp_dir();
+        p.push(format!("exfat_stage3_{}_dir_err.img", std::process::id()));
+        p
+    };
+    std::fs::write(&path, &img).expect("запись образа");
+
+    // Кластер каталога docs/ (7) нечитаем.
+    let docs = layout.cluster_offset(7).expect("смещение docs");
+    let mut device = FlakyDevice {
+        inner: ImageFileDevice::open(&path).expect("открытие образа"),
+        fail: vec![(docs, docs + 4096)],
+    };
+    let mut volume = Volume::open(&mut device).expect("открытие тома");
+    let fs = VirtualFileSystem::build(&mut volume, &mut device)
+        .expect("ошибка чтения каталога не должна обрывать построение дерева");
+
+    // Остальное дерево построено.
+    let root_names: Vec<&str> = fs.children_of(fs.root).map(|n| n.name.as_str()).collect();
+    assert!(root_names.contains(&"hello.txt"), "корень: {root_names:?}");
+    assert!(root_names.contains(&"deleted.docx"), "корень: {root_names:?}");
+
+    // Узел docs существует, но его содержимое пропущено.
+    let docs_node = fs
+        .children_of(fs.root)
+        .find(|n| n.name == "docs")
+        .expect("docs должен существовать");
+    assert_eq!(
+        fs.children_of(docs_node.index).count(),
+        0,
+        "содержимое docs пропущено"
+    );
+
+    assert!(
+        !fs.warnings.is_empty(),
+        "ошибка должна попасть в warnings: {:?}",
+        fs.warnings
+    );
+
+    std::fs::remove_file(&path).ok();
+}
+
+/// P1-13: ошибка чтения сектора FAT не обрывает построение дерева —
+/// записывается предупреждение, поиск потерянных цепочек пропускается.
+#[test]
+fn fat_read_error_does_not_abort_tree_build() {
+    let layout = Layout::default();
+    let img = layout.build();
+    let path = {
+        let mut p = std::env::temp_dir();
+        p.push(format!("exfat_stage3_{}_fat_err.img", std::process::id()));
+        p
+    };
+    std::fs::write(&path, &img).expect("запись образа");
+
+    // FAT нечитаем целиком.
+    let sector = exfat_core::testimg::SECTOR_SIZE as u64;
+    let base = layout.partition_lba as u64 * sector;
+    let fat_start = base + layout.fat_offset as u64 * sector;
+    let fat_end = fat_start + layout.fat_length as u64 * sector;
+    let mut device = FlakyDevice {
+        inner: ImageFileDevice::open(&path).expect("открытие образа"),
+        fail: vec![(fat_start, fat_end)],
+    };
+    let mut volume = Volume::open(&mut device).expect("открытие тома");
+    let fs = VirtualFileSystem::build(&mut volume, &mut device)
+        .expect("ошибка чтения FAT не должна обрывать построение дерева");
+
+    let root_names: Vec<&str> = fs.children_of(fs.root).map(|n| n.name.as_str()).collect();
+    assert!(root_names.contains(&"hello.txt"), "корень: {root_names:?}");
+    assert!(
+        fs.warnings.iter().any(|w| w.contains("FAT")),
+        "предупреждение о FAT: {:?}",
+        fs.warnings
+    );
+
+    std::fs::remove_file(&path).ok();
+}

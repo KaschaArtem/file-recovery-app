@@ -16,6 +16,9 @@ use crate::volume::Volume;
 const MAX_DEPTH: usize = 32;
 /// Максимум узлов в дереве (защита от раздувания на повреждённых томах).
 const MAX_NODES: usize = 500_000;
+/// Максимум предупреждений в списке (защита от раздувания памяти на
+/// полностью нечитаемых томах).
+const MAX_WARNINGS: usize = 1000;
 /// Имя виртуальной папки потерянных цепочек.
 pub const LOST_FILES_DIR: &str = "$LostFiles";
 /// Имя виртуальной папки файлов, найденных карвингом.
@@ -65,6 +68,10 @@ pub struct VirtualFileSystem {
     pub volume_label: Option<String>,
     /// Индекс виртуальной папки `$LostFiles` (если найдены потерянные цепочки).
     pub lost_files: Option<usize>,
+    /// Предупреждения, накопленные при построении дерева (P1-13): ошибки
+    /// чтения каталогов и секторов FAT. Не обрывают сканирование — только
+    /// сообщают, что часть дерева не была прочитана.
+    pub warnings: Vec<String>,
 }
 
 /// Прогресс построения дерева (для отображения в UI).
@@ -106,6 +113,7 @@ impl VirtualFileSystem {
             root: 0,
             volume_label: volume.volume_label.clone(),
             lost_files: None,
+            warnings: Vec::new(),
         };
 
         // Корневой узел.
@@ -124,6 +132,11 @@ impl VirtualFileSystem {
             status: RecoveryStatus::Intact,
         });
         fs.root = 0;
+
+        // P1-13: Up-case Table не загрузилась — сравнение имён регистрозависимое.
+        if volume.upcase.is_empty() {
+            fs.warn("Up-case Table не загружена: сравнение имён регистрозависимое".to_string());
+        }
 
         // Все кластеры, уже занятые деревом (для поиска потерянных цепочек).
         let mut used_clusters: HashSet<u32> = HashSet::new();
@@ -185,6 +198,14 @@ impl VirtualFileSystem {
         progress(fs.snapshot_progress(0));
 
         Ok(fs)
+    }
+
+    /// Добавить предупреждение в список (P1-13). Не обрывает сканирование;
+    /// список ограничен [`MAX_WARNINGS`], чтобы не раздувать память.
+    fn warn(&mut self, message: String) {
+        if self.warnings.len() < MAX_WARNINGS {
+            self.warnings.push(message);
+        }
     }
 
     /// Снимок прогресса по текущему содержимому дерева.
@@ -349,7 +370,7 @@ impl VirtualFileSystem {
         // Цепочка кластеров каталога.
         let chain = if is_root {
             // Корень всегда по FAT (см. doc у метода).
-            Self::fat_chain(volume, device, cluster)
+            self.fat_chain(volume, device, cluster)
         } else if no_fat_chain {
             // NoFatChain-каталог: кластеры лежат подряд от `first_cluster`,
             // их FAT-записи нулевые — чтение по FAT теряет всё начиная со
@@ -371,7 +392,7 @@ impl VirtualFileSystem {
                 .map(|i| (start + i) as u32)
                 .collect()
         } else {
-            Self::fat_chain(volume, device, cluster)
+            self.fat_chain(volume, device, cluster)
         };
         if chain.is_empty() {
             return Ok(());
@@ -385,8 +406,15 @@ impl VirtualFileSystem {
             .iter()
             .filter_map(|&c| volume.cluster_offset(c))
             .collect();
-        let raw = dir_entry::read_directory_at(device, &offsets, cluster_size)
-            .map_err(RecoveryError::Io)?;
+        // P1-13: ошибка чтения каталога не обрывает построение дерева —
+        // содержимое этого каталога пропускается, ошибка пишется в warnings.
+        let raw = match dir_entry::read_directory_at(device, &offsets, cluster_size) {
+            Ok(raw) => raw,
+            Err(e) => {
+                self.warn(format!("каталог (кластер {cluster}): ошибка чтения: {e}"));
+                return Ok(());
+            }
+        };
         let entries = dir_entry::parse_entries(&raw);
 
         progress(self.snapshot_progress(cluster));
@@ -437,14 +465,23 @@ impl VirtualFileSystem {
 
     /// Цепочка кластеров каталога по FAT: не больше числа кластеров тома —
     /// цикл в повреждённой FAT не даёт больше звеньев (P1-10); при ошибке
-    /// чтения — один кластер.
-    fn fat_chain(volume: &mut Volume, device: &mut dyn BlockDevice, cluster: u32) -> Vec<u32> {
+    /// чтения — один кластер и предупреждение в [`VirtualFileSystem::warnings`]
+    /// (P1-13: ошибка сектора FAT не обрывает построение дерева).
+    fn fat_chain(
+        &mut self,
+        volume: &mut Volume,
+        device: &mut dyn BlockDevice,
+        cluster: u32,
+    ) -> Vec<u32> {
         if volume.boot.cluster_count > 0 {
             let limit = volume.boot.cluster_count as usize;
-            volume
-                .fat
-                .chain(device, cluster, limit)
-                .unwrap_or_else(|_| vec![cluster])
+            match volume.fat.chain(device, cluster, limit) {
+                Ok(chain) => chain,
+                Err(e) => {
+                    self.warn(format!("FAT: ошибка чтения цепочки кластера {cluster}: {e}"));
+                    vec![cluster]
+                }
+            }
         } else {
             vec![cluster]
         }
@@ -527,14 +564,25 @@ impl VirtualFileSystem {
 
         let mut lost: Vec<u32> = Vec::new();
         let mut seen: HashSet<u32> = HashSet::new();
+        // P1-13: предупреждение о нечитаемой FAT пишется один раз.
+        let mut fat_warned = false;
 
         for cluster in 2..=cluster_count.saturating_add(1) {
             if occupied.contains(&cluster) || seen.contains(&cluster) {
                 continue;
             }
-            let value = match volume.fat.entry_value(device, cluster)? {
-                Some(v) => v,
-                None => continue,
+            let value = match volume.fat.entry_value(device, cluster) {
+                Ok(Some(v)) => v,
+                Ok(None) => continue,
+                Err(e) => {
+                    // Ошибка чтения сектора FAT не обрывает построение дерева:
+                    // поиск потерянных цепочек пропускается целиком.
+                    if !fat_warned {
+                        self.warn(format!("FAT: ошибка чтения при поиске потерянных цепочек: {e}"));
+                        fat_warned = true;
+                    }
+                    break;
+                }
             };
             // Кандидат: кластер — начало цепочки (на него никто не ссылается)
             // и цепочка не упомянута в дереве. Проверяем «осиротевший» EOC:
@@ -543,10 +591,17 @@ impl VirtualFileSystem {
                 continue; // свободен
             }
             // Цепочка от кластера: не больше числа кластеров тома (P1-10).
-            let chain = volume
-                .fat
-                .chain(device, cluster, volume.boot.cluster_count as usize)
-                .unwrap_or_else(|_| vec![cluster]);
+            let chain = match volume.fat.chain(device, cluster, volume.boot.cluster_count as usize)
+            {
+                Ok(chain) => chain,
+                Err(e) => {
+                    if !fat_warned {
+                        self.warn(format!("FAT: ошибка чтения цепочки кластера {cluster}: {e}"));
+                        fat_warned = true;
+                    }
+                    break;
+                }
+            };
             let all_unused = chain.iter().all(|&c| !occupied.contains(&c) && !seen.contains(&c));
             if !all_unused {
                 for &c in &chain {
@@ -588,10 +643,20 @@ impl VirtualFileSystem {
         let mut i = 0;
         while i < lost.len() {
             let start = lost[i];
-            let chain: Vec<u32> = volume
-                .fat
-                .chain(device, start, volume.boot.cluster_count as usize)
-                .unwrap_or_else(|_| vec![start]);
+            let chain: Vec<u32> = match volume.fat.chain(
+                device,
+                start,
+                volume.boot.cluster_count as usize,
+            ) {
+                Ok(chain) => chain,
+                Err(e) => {
+                    if !fat_warned {
+                        self.warn(format!("FAT: ошибка чтения цепочки кластера {start}: {e}"));
+                        fat_warned = true;
+                    }
+                    vec![start]
+                }
+            };
             let len = chain.len();
             for &c in &chain {
                 occupied.insert(c);

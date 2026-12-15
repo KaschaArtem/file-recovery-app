@@ -118,6 +118,42 @@ fn loads_fat_bitmap_and_upcase() {
     std::fs::remove_file(&path).ok();
 }
 
+/// P1-13: ошибка загрузки Up-case Table (нечётная длина) не мешает
+/// открытию тома — таблица остаётся пустой, кластер сохраняется.
+#[test]
+fn opens_volume_when_upcase_table_fails_to_load() {
+    let layout = Layout::default();
+    let mut img = layout.build();
+    let root = layout.cluster_offset(layout.root_cluster).expect("корень") as usize;
+
+    // Найдем запись 0x82 в корне и испортим DataLength (нечётное число).
+    let mut patched = false;
+    for entry in img[root..root + 4096].as_chunks_mut::<32>().0.iter_mut() {
+        if entry[0] == 0x82 {
+            entry[24..32].copy_from_slice(&5u64.to_le_bytes());
+            patched = true;
+            break;
+        }
+    }
+    assert!(patched, "запись 0x82 не найдена в корне");
+
+    let path = temp_image("bad_upcase.img", &img);
+    let mut device = ImageFileDevice::open(&path).expect("открытие образа");
+    let volume = Volume::open(&mut device)
+        .expect("ошибка загрузки Up-case Table не должна мешать открытию тома");
+
+    assert!(
+        volume.upcase.is_empty(),
+        "таблица должна остаться пустой после ошибки загрузки"
+    );
+    assert_eq!(
+        volume.upcase.first_cluster, layout.upcase_cluster,
+        "первый кластер берётся из записи 0x82"
+    );
+
+    std::fs::remove_file(&path).ok();
+}
+
 #[test]
 fn detects_corrupted_main_and_falls_back_to_backup() {
     let layout = Layout::default();

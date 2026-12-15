@@ -93,9 +93,11 @@ impl Volume {
         let bitmap =
             AllocationBitmap::load(device, &boot, bitmap_spec.0, bitmap_spec.1)
                 .map_err(RecoveryError::Io)?;
-        let upcase =
-            UpcaseTable::load(device, &boot, upcase_spec.0, upcase_spec.1)
-                .map_err(RecoveryError::Io)?;
+        // P1-13: ошибка загрузки Up-case Table не мешает открытию тома —
+        // таблица остаётся пустой (сравнение имён становится регистрозависимым),
+        // первый кластер сохраняется, чтобы он не попал в $LostFiles.
+        let upcase = UpcaseTable::load(device, &boot, upcase_spec.0, upcase_spec.1)
+            .unwrap_or_else(|_| UpcaseTable::empty(upcase_spec.0));
 
         let fat = FatTable::new(&boot).map_err(RecoveryError::Io)?;
 
