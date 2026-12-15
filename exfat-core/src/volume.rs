@@ -45,8 +45,10 @@ impl Volume {
         let mut sector0 = vec![0u8; sector_size as usize];
         device.read_exact_at(0, &mut sector0)?;
 
-        // Кандидаты: сектор 0 — всегда, даже обнулённый (P0-6), и разделы MBR.
-        let candidates = crate::mbr::volume_candidates(&sector0);
+        // Кандидаты: сектор 0 — всегда, даже обнулённый (P0-6), разделы GPT
+        // (P3-2) и разделы MBR.
+        let gpt = crate::gpt::load(device);
+        let candidates = crate::mbr::volume_candidates(&sector0, gpt.as_ref());
 
         let mut any_parsed = false;
         let mut last_error: Option<ParseError> = None;
@@ -122,8 +124,9 @@ impl Volume {
 
 /// Размеры сектора, которые пробуются при поиске VBR (P0-6): заявленный
 /// устройством (не меньше [`boot::VBR_MIN_SIZE`] — его значение может быть
-/// неверным), затем стандартные 512 и 4096.
-fn sector_sizes_to_try(device: &dyn BlockDevice) -> Vec<u64> {
+/// неверным), затем стандартные 512 и 4096. Та же последовательность
+/// используется для чтения заголовка GPT (P3-2).
+pub(crate) fn sector_sizes_to_try(device: &dyn BlockDevice) -> Vec<u64> {
     let mut sizes = vec![device.sector_size().max(boot::VBR_MIN_SIZE as u32) as u64];
     for size in [512u64, 4096u64] {
         if !sizes.contains(&size) {

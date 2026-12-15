@@ -226,6 +226,28 @@ fn opens_superfloppy_image_without_partition_table() {
     std::fs::remove_file(&path).ok();
 }
 
+/// P3-2: том на **GPT-диске** — protective MBR (записей типа exFAT нет),
+/// заголовок GPT в LBA 1 и таблица записей с LBA раздела.
+#[test]
+fn opens_volume_on_gpt_disk() {
+    let layout = Layout::default();
+    let mut img = layout.build();
+    testimg::wrap_gpt(&mut img, layout.partition_lba);
+    let path = temp_image("gpt.img", &img);
+
+    let mut device = ImageFileDevice::open(&path).expect("открытие образа");
+    let volume = Volume::open(&mut device).expect("том на GPT-диске должен открываться");
+    assert_eq!(volume.boot.volume_serial_number, layout.volume_serial);
+    assert_eq!(volume.sector_size, testimg::SECTOR_SIZE as u32);
+    assert_eq!(
+        volume.boot.base_sector,
+        layout.partition_lba as u64,
+        "начало тома — LBA раздела из GPT"
+    );
+
+    std::fs::remove_file(&path).ok();
+}
+
 #[test]
 fn probe_detects_exfat_through_mbr_partition() {
     let layout = Layout::default();

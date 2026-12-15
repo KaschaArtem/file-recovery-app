@@ -135,7 +135,9 @@ pub fn probe(
         return Ok(detected);
     }
 
-    for base in crate::mbr::volume_candidates(&sector0) {
+    // Разделы GPT (P3-2): на GPT-диске MBR содержит только protective-запись.
+    let gpt = crate::gpt::load(device.as_mut());
+    for base in crate::mbr::volume_candidates(&sector0, gpt.as_ref()) {
         let boot_sector = match find_boot(device.as_mut(), base) {
             BootSearch::Found(boot, _) => boot,
             _ => continue,

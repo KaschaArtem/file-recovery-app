@@ -66,6 +66,27 @@ fn rejects_non_exfat_image() {
     std::fs::remove_file(&path).ok();
 }
 
+/// P3-2: exFAT-раздел на **GPT-диске** обнаруживается — VBR находится
+/// по LBA из таблицы GPT, а MBR содержит только protective-запись `0xEE`.
+#[test]
+fn detects_gpt_disk() {
+    let layout = Layout::default();
+    let mut img = layout.build();
+    testimg::wrap_gpt(&mut img, layout.partition_lba);
+    let path = write_temp_image("gpt.img", &img);
+
+    let candidate = DeviceCandidate {
+        path: path.clone(),
+        kind: DeviceKind::Image,
+    };
+    let detected = scan::detect(&candidate).expect("детект не должен падать");
+    assert!(detected.is_exfat, "GPT-раздел с exFAT должен распознаваться");
+    assert_eq!(detected.sector_size, 512);
+    assert_eq!(detected.serial_number, layout.volume_serial);
+
+    std::fs::remove_file(&path).ok();
+}
+
 #[test]
 fn enumerates_candidates_without_panicking() {
     // На машине без прав администратора список может быть пуст — важно,

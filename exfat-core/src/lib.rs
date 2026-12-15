@@ -17,6 +17,7 @@ pub mod device;
 pub mod dir_entry;
 pub mod error;
 pub mod fat;
+pub mod gpt;
 pub mod mbr;
 pub mod recovery;
 pub mod scan;

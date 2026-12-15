@@ -531,6 +531,65 @@ pub fn wrap_vhd(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Обернуть образ диска в **GPT** (GUID Partition Table): protective MBR
+/// (сектор 0), заголовок GPT (сектор 1) и таблица записей (секторы 2..34)
+/// с одним разделом Microsoft Basic Data, начинающимся с `partition_lba`.
+///
+/// Тестовая заготовка P3-2: на таком диске MBR не содержит записей типа
+/// exFAT — том находится только через LBA из GPT. Требования к образу:
+/// `partition_lba >= 34` (таблица из 128 записей по 128 байт занимает
+/// секторы 2..33) и `partition_lba` не за концом образа.
+pub fn wrap_gpt(image: &mut [u8], partition_lba: u32) {
+    const ENTRY_COUNT: usize = 128;
+    const ENTRY_SIZE: usize = 128;
+    const ENTRIES_LBA: usize = 2;
+    let total_sectors = image.len() as u64 / SECTOR_SIZE as u64;
+
+    // Protective MBR: один раздел типа 0xEE на весь диск (UEFI).
+    let mut mbr = [0u8; SECTOR_SIZE];
+    let count = (total_sectors - 1).min(u32::MAX as u64) as u32;
+    mbr[450] = 0xEE; // тип раздела
+    mbr[454..458].copy_from_slice(&1u32.to_le_bytes()); // первый LBA
+    mbr[458..462].copy_from_slice(&count.to_le_bytes()); // число секторов
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    image[..SECTOR_SIZE].copy_from_slice(&mbr);
+
+    // Таблица записей в секторах 2..33: запись 0 — Basic Data с разделом
+    // на partition_lba, остальные свободны (нулевой тип).
+    let entries_start = ENTRIES_LBA * SECTOR_SIZE;
+    let entries_len = ENTRY_COUNT * ENTRY_SIZE;
+    image[entries_start..entries_start + entries_len].fill(0);
+    let entry = &mut image[entries_start..entries_start + ENTRY_SIZE];
+    entry[0..16].copy_from_slice(&crate::gpt::BASIC_DATA_GUID);
+    entry[16..32].copy_from_slice(&[0x5A; 16]); // уникальный GUID (заглушка)
+    entry[32..40].copy_from_slice(&(partition_lba as u64).to_le_bytes());
+    entry[40..48].copy_from_slice(&(total_sectors - 1).to_le_bytes());
+    for (i, unit) in "exFAT".encode_utf16().enumerate() {
+        entry[56 + i * 2..58 + i * 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    let entries_crc = crate::gpt::crc32(&image[entries_start..entries_start + entries_len]);
+
+    // Заголовок GPT в секторе 1: 92 байта из 512, остальное ноль.
+    let mut header = [0u8; 92];
+    header[0..8].copy_from_slice(b"EFI PART");
+    header[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes()); // ревизия 1.0
+    header[12..16].copy_from_slice(&92u32.to_le_bytes()); // размер заголовка
+    // header[16..20] — CRC заголовка, считается ниже (поле равно нулю).
+    header[24..32].copy_from_slice(&1u64.to_le_bytes()); // текущий LBA = 1
+    header[32..40].copy_from_slice(&(total_sectors - 1).to_le_bytes()); // backup LBA
+    header[40..48].copy_from_slice(&34u64.to_le_bytes()); // первый usable LBA
+    header[48..56].copy_from_slice(&(total_sectors - 34).to_le_bytes()); // последний usable
+    header[56..72].copy_from_slice(&[0x77; 16]); // GUID диска
+    header[72..80].copy_from_slice(&(ENTRIES_LBA as u64).to_le_bytes());
+    header[80..84].copy_from_slice(&(ENTRY_COUNT as u32).to_le_bytes());
+    header[84..88].copy_from_slice(&(ENTRY_SIZE as u32).to_le_bytes());
+    header[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+    let header_crc = crate::gpt::crc32(&header);
+    header[16..20].copy_from_slice(&header_crc.to_le_bytes());
+    image[SECTOR_SIZE..SECTOR_SIZE + 92].copy_from_slice(&header);
+}
+
 /// Хеш FNV-1a (для детерминированного UUID в футере VHD).
 fn fnv1a(data: &[u8], seed: u64) -> u64 {
     let mut hash = seed;
