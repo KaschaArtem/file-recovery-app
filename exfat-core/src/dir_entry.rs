@@ -167,7 +167,12 @@ impl FileNode {
 /// Результат сборки одной связки записей.
 #[derive(Debug, Clone)]
 struct PendingFile {
-    name: String,
+    /// Имя: UTF-16 единицы, собранные из всех File Name Entries.
+    /// Декодируются целиком в [`PendingFile::into_node`] — иначе
+    /// суррогатные пары символов вне BMP теряются (P1-14).
+    name_units: Vec<u16>,
+    /// NameLength из Stream Extension @3: число UTF-16 единиц имени.
+    name_length: usize,
     attributes: u16,
     deleted: bool,
     first_cluster: u32,
@@ -190,7 +195,8 @@ impl State {
         match std::mem::replace(self, State::Idle) {
             State::GotFile(f) | State::GotStream(f) => f,
             State::Idle => PendingFile {
-                name: String::new(),
+                name_units: Vec::new(),
+                name_length: 0,
                 attributes: 0,
                 deleted: false,
                 first_cluster: 0,
@@ -232,7 +238,8 @@ pub fn parse_entries(raw: &[u8]) -> Vec<FileNode> {
                 }
                 let attributes = le_u16(entry, 4).unwrap_or(0);
                 state = State::GotFile(PendingFile {
-                    name: String::new(),
+                    name_units: Vec::new(),
+                    name_length: 0,
                     attributes,
                     deleted,
                     first_cluster: 0,
@@ -242,6 +249,13 @@ pub fn parse_entries(raw: &[u8]) -> Vec<FileNode> {
                 });
             }
             entry_type::STREAM => {
+                // P1-14: старший бит Stream Extension должен совпадать с
+                // File Entry — иначе набор смешан (записи удалённого и
+                // активного файлов) и данных из него не берём.
+                if matches!(&state, State::GotFile(f) if f.deleted != deleted) {
+                    state = State::Idle;
+                    continue;
+                }
                 if let State::GotFile(_) = &state {
                     let mut file = state.take();
                     let flags = entry[1];
@@ -256,6 +270,9 @@ pub fn parse_entries(raw: &[u8]) -> Vec<FileNode> {
                     // невозможно восстановить.
                     file.first_cluster = le_u32_at(entry, 20);
                     file.data_length = le_u64_at(entry, 24);
+                    // NameLength @3: сколько UTF-16 единиц имени ожидается
+                    // (P1-14) — записи имени обрезаются по этой границе.
+                    file.name_length = entry[3] as usize;
                     // ValidDataLength @8 (P1-12): граница достоверных данных.
                     // За пределами DataLength поле не имеет смысла —
                     // обрезаем, чтобы не читать мусор из соседних полей.
@@ -268,15 +285,20 @@ pub fn parse_entries(raw: &[u8]) -> Vec<FileNode> {
             }
             entry_type::NAME => {
                 if let State::GotStream(file) = &mut state {
-                    // Имя: UTF-16LE, до 15 символов в записи, начиная с байта 2.
-                    for pair in entry[2..ENTRY_SIZE].as_chunks::<2>().0 {
+                    // P1-14: запись имени с чужим старшим битом к набору не
+                    // относится — не смешиваем удалённые и активные записи.
+                    if file.deleted != deleted {
+                        continue;
+                    }
+                    // Имя: UTF-16LE, до 15 единиц в записи, начиная с байта 2;
+                    // суммарно — не больше NameLength единиц (Stream @3).
+                    let room = file.name_length.saturating_sub(file.name_units.len());
+                    for pair in entry[2..ENTRY_SIZE].as_chunks::<2>().0.iter().take(room) {
                         let unit = u16::from_le_bytes([pair[0], pair[1]]);
                         if unit == 0 {
                             break;
                         }
-                        if let Some(ch) = char::from_u32(unit as u32) {
-                            file.name.push(ch);
-                        }
+                        file.name_units.push(unit);
                     }
                 }
             }
@@ -297,7 +319,9 @@ pub fn parse_entries(raw: &[u8]) -> Vec<FileNode> {
 impl PendingFile {
     fn into_node(self) -> FileNode {
         let is_directory = self.attributes & attrs::DIRECTORY != 0;
-        let mut name = self.name;
+        // P1-14: все UTF-16 единицы декодируются целиком — суррогатные
+        // пары символов вне BMP сохраняются.
+        let mut name = String::from_utf16_lossy(&self.name_units);
         if name.is_empty() {
             name = "<no name>".to_string();
         }
@@ -363,33 +387,38 @@ mod tests {
         v.to_le_bytes()
     }
 
-    /// Связка записей: File + Stream + Name.
+    /// Связка записей: File + Stream + Name (+ доп. записи имени по 15 единиц).
     fn file_set(name: &str, deleted: bool, cluster: u32, len: u64, no_fat: bool) -> Vec<u8> {
+        let name_utf16: Vec<u16> = name.encode_utf16().collect();
+        let name_entries = name_utf16.len().div_ceil(15);
+
         let mut file = [0u8; 32];
         file[0] = if deleted { 0x05 } else { 0x85 };
         // SecondaryCount считает только вторичные записи (Stream + Name),
         // первичная File в счёт не входит — по спецификации exFAT.
-        file[1] = 2;
+        file[1] = (1 + name_entries) as u8;
         file[4..6].copy_from_slice(&u16le(attrs::ARCHIVE));
 
         let mut stream = [0u8; 32];
         stream[0] = if deleted { 0x40 } else { 0xC0 };
         stream[1] = 0x01 | if no_fat { 0x02 } else { 0 };
-        stream[3] = name.len() as u8;
+        // NameLength — число UTF-16 единиц, а не байт (P1-14).
+        stream[3] = name_utf16.len() as u8;
         // Смещения по спецификации: FirstCluster @20 (u32), DataLength @24 (u64).
         stream[20..24].copy_from_slice(&cluster.to_le_bytes());
         stream[24..32].copy_from_slice(&len.to_le_bytes());
 
-        let mut name_entry = [0u8; 32];
-        name_entry[0] = if deleted { 0x41 } else { 0xC1 };
-        for (i, unit) in name.encode_utf16().enumerate() {
-            name_entry[2 + i * 2..4 + i * 2].copy_from_slice(&u16le(unit));
-        }
-
         let mut out = Vec::new();
         out.extend_from_slice(&file);
         out.extend_from_slice(&stream);
-        out.extend_from_slice(&name_entry);
+        for chunk in name_utf16.chunks(15) {
+            let mut name_entry = [0u8; 32];
+            name_entry[0] = if deleted { 0x41 } else { 0xC1 };
+            for (i, unit) in chunk.iter().enumerate() {
+                name_entry[2 + i * 2..4 + i * 2].copy_from_slice(&u16le(*unit));
+            }
+            out.extend_from_slice(&name_entry);
+        }
         out
     }
 
@@ -417,6 +446,73 @@ mod tests {
     }
 
     #[test]
+    fn keeps_surrogate_pairs_in_names() {
+        // P1-14: символ вне BMP кодируется суррогатной парой (2 UTF-16
+        // единицы) и может пересекать границу File Name Entries — единицы
+        // собираются целиком и декодируются через from_utf16_lossy,
+        // а не поштучно через char::from_u32 (который отбрасывает
+        // суррогаты).
+        let name = format!("{}{}", "x".repeat(14), "\u{1D11E}"); // 16 единиц = 2 записи
+        let raw = file_set(&name, false, 5, 10, true);
+        let nodes = parse_entries(&raw);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, name);
+    }
+
+    #[test]
+    fn truncates_name_by_name_length() {
+        // P1-14: NameLength (Stream Extension @3) задаёт число UTF-16
+        // единиц имени — мусор за этой границей в имя не попадает.
+        let mut raw = file_set("hello.txt", false, 5, 10, true);
+        raw[32 + 3] = 3; // NameLength = 3
+        for unit in raw[64 + 2..64 + 32].as_chunks_mut::<2>().0 {
+            // Нулевой терминатор заменяем мусором, чтобы проверялась
+            // именно граница NameLength, а не остановка по нулю.
+            if u16::from_le_bytes([unit[0], unit[1]]) == 0 {
+                unit.copy_from_slice(&u16le(b'z' as u16));
+            }
+        }
+        let nodes = parse_entries(&raw);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "hel");
+    }
+
+    #[test]
+    fn does_not_mix_deleted_and_active_entries_in_one_set() {
+        // P1-14: File Entry активна, а Stream/Name удалены — набор
+        // смешанный (записи двух наборов), данные и имя не берём.
+        let mut raw = file_set("zombie.txt", false, 5, 10, true);
+        raw[32] &= 0x7F; // Stream: старший бит сброшен
+        raw[64] &= 0x7F; // Name: старший бит сброшен
+        let nodes = parse_entries(&raw);
+        assert!(
+            nodes.is_empty(),
+            "смешанный набор не должен давать узел: {nodes:?}"
+        );
+
+        // Обратная сторона: удалённая File Entry + активные вторичные.
+        let mut raw = file_set("old.txt", true, 5, 10, true);
+        raw[32] |= 0x80; // Stream: старший бит установлен
+        raw[64] |= 0x80; // Name: старший бит установлен
+        let nodes = parse_entries(&raw);
+        assert!(
+            nodes.is_empty(),
+            "смешанный набор не должен давать узел: {nodes:?}"
+        );
+    }
+
+    #[test]
+    fn ignores_name_entry_with_mismatched_in_use_bit() {
+        // File и Stream активны, Name удалена: данные восстановимы,
+        // но чужое имя не подмешиваем — узел остаётся без имени.
+        let mut raw = file_set("ghost.txt", false, 5, 10, true);
+        raw[64] &= 0x7F; // Name: старший бит сброшен
+        let nodes = parse_entries(&raw);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "<no name>");
+    }
+
+    #[test]
     fn stream_fields_follow_spec_offsets() {
         // Раскладка Stream Extension (0xC0) по спецификации exFAT:
         // FirstCluster (u32) @20, DataLength (u64) @24. Регрессия: при
@@ -441,6 +537,9 @@ mod tests {
         let mut raw = file_set("x", false, 5, 10, true);
         raw.truncate(64); // оставляем File + Stream
         let units: Vec<u16> = name.encode_utf16().collect();
+        // NameLength должен соответствовать имени (Stream Extension @3) —
+        // иначе записи имени обрезаются по границе (P1-14).
+        raw[32 + 3] = units.len() as u8;
         for chunk in units.chunks(15) {
             let mut entry = [0u8; 32];
             entry[0] = 0xC1;

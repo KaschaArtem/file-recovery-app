@@ -80,8 +80,13 @@ impl UpcaseTable {
     }
 
     /// Привести строку к верхнему регистру (для поиска/фильтрации).
+    ///
+    /// Единицы UTF-16 собираются и декодируются целиком
+    /// ([`String::from_utf16_lossy`]) — суррогатные пары символов вне BMP
+    /// не распадаются на два U+FFFD (P1-14).
     pub fn to_upper_str(&self, s: &str) -> String {
-        s.encode_utf16().map(|c| char::from_u32(self.to_upper(c) as u32).unwrap_or('\u{FFFD}')).collect()
+        let units: Vec<u16> = s.encode_utf16().map(|c| self.to_upper(c)).collect();
+        String::from_utf16_lossy(&units)
     }
 
     /// Число записей таблицы.
@@ -121,5 +126,21 @@ mod tests {
         }
         let table = UpcaseTable::from_entries(entries);
         assert_eq!(table.to_upper_str("Hello.TXT"), "HELLO.TXT");
+    }
+
+    #[test]
+    fn to_upper_str_keeps_surrogate_pairs() {
+        // P1-14: единицы UTF-16 собираются целиком и декодируются через
+        // from_utf16_lossy — суррогатная пара символа вне BMP не
+        // распадается на два U+FFFD.
+        let mut entries: Vec<u16> = (0..128u16).collect();
+        for ch in b'a'..=b'z' {
+            entries[ch as usize] = (ch - 0x20) as u16;
+        }
+        let table = UpcaseTable::from_entries(entries);
+        assert_eq!(
+            table.to_upper_str("a\u{1D11E}b"),
+            "A\u{1D11E}B"
+        );
     }
 }
