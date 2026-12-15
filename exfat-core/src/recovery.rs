@@ -22,8 +22,6 @@ use crate::error::{IoError, IoResult};
 use crate::vfs::VirtualFileSystem;
 use crate::volume::Volume;
 
-/// Максимальное число кластеров в цепочке одного файла (защита от циклов).
-const MAX_CHAIN: usize = 1_000_000;
 /// Сколько раз подряд пропускать сбойный сектор, прежде чем сдаться.
 const MAX_SECTOR_RETRIES: usize = 2;
 
@@ -315,12 +313,15 @@ impl<'a> RecoveryEngine<'a> {
     }
 
     /// Вычислить цепочку кластеров файла (последовательно или по FAT).
+    ///
+    /// Ограничение длины — число кластеров тома (P1-10): цикл в
+    /// повреждённой FAT не даёт больше звеньев.
     pub fn clusters_for(&mut self, node: &FileNode) -> IoResult<Vec<u32>> {
         node.cluster_chain(
             self.device,
             &mut self.volume.fat,
             self.volume.cluster_size,
-            MAX_CHAIN,
+            self.volume.boot.cluster_count as usize,
             self.volume.boot.cluster_count,
         )
     }

@@ -163,6 +163,56 @@ fn short_fat_chain_is_not_intact() {
     std::fs::remove_file(&path).ok();
 }
 
+/// P1-10: длина цепочки ограничена `cluster_count`, а не константой
+/// `MAX_CHAIN = 1_000_000`: циклическая FAT в потерянной цепочке не
+/// даёт узел с `data_length` больше всего тома.
+#[test]
+fn lost_chain_cycle_bounded_by_cluster_count() {
+    let layout = Layout::default();
+    let img = layout.build();
+    let path = {
+        let mut p = std::env::temp_dir();
+        p.push(format!("exfat_stage3_{}_cycle.img", std::process::id()));
+        p
+    };
+    std::fs::write(&path, &img).expect("запись образа");
+
+    let mut device = ImageFileDevice::open(&path).expect("открытие образа");
+    let mut volume = Volume::open(&mut device).expect("открытие тома");
+
+    // Цикл в FAT: 12 → 13 → 12 (кластер 12 — потерянная цепочка образа).
+    use std::io::{Seek, Write};
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("образ на запись");
+    f.seek(std::io::SeekFrom::Start(volume.boot.fat_offset_bytes() + 12 * 4))
+        .expect("seek FAT[12]");
+    f.write_all(&13u32.to_le_bytes()).expect("FAT[12] = 13");
+    f.seek(std::io::SeekFrom::Start(volume.boot.fat_offset_bytes() + 13 * 4))
+        .expect("seek FAT[13]");
+    f.write_all(&12u32.to_le_bytes()).expect("FAT[13] = 12");
+    drop(f);
+
+    let fs = VirtualFileSystem::build(&mut volume, &mut device).expect("VFS");
+
+    let lost_index = fs.lost_files.expect("$LostFiles должна существовать");
+    let lost: Vec<_> = fs.children_of(lost_index).collect();
+    assert!(!lost.is_empty(), "циклическая цепочка должна найтись");
+
+    let volume_bytes = layout.cluster_count as u64 * exfat_core::testimg::CLUSTER_SIZE as u64;
+    for node in lost {
+        assert!(
+            node.data_length <= volume_bytes,
+            "{}: data_length {} больше тома ({volume_bytes})",
+            node.name,
+            node.data_length
+        );
+    }
+
+    std::fs::remove_file(&path).ok();
+}
+
 #[test]
 fn finds_orphaned_chains_in_lost_files() {
     let (path, fs) = build_fs("lost.img");

@@ -16,8 +16,6 @@ use crate::volume::Volume;
 const MAX_DEPTH: usize = 32;
 /// Максимум узлов в дереве (защита от раздувания на повреждённых томах).
 const MAX_NODES: usize = 500_000;
-/// Ограничение на длину цепочки одного файла (кластеров).
-const MAX_CHAIN: usize = 1_000_000;
 /// Имя виртуальной папки потерянных цепочек.
 pub const LOST_FILES_DIR: &str = "$LostFiles";
 /// Имя виртуальной папки файлов, найденных карвингом.
@@ -156,7 +154,7 @@ impl VirtualFileSystem {
                         device,
                         &mut volume.fat,
                         cluster_size,
-                        MAX_CHAIN,
+                        volume.boot.cluster_count as usize,
                         volume.boot.cluster_count,
                     )
                     .unwrap_or_default(),
@@ -432,11 +430,12 @@ impl VirtualFileSystem {
         Ok(())
     }
 
-    /// Цепочка кластеров каталога по FAT: не больше [`MAX_CHAIN`] звеньев
-    /// и не больше числа кластеров тома; при ошибке чтения — один кластер.
+    /// Цепочка кластеров каталога по FAT: не больше числа кластеров тома —
+    /// цикл в повреждённой FAT не даёт больше звеньев (P1-10); при ошибке
+    /// чтения — один кластер.
     fn fat_chain(volume: &mut Volume, device: &mut dyn BlockDevice, cluster: u32) -> Vec<u32> {
         if volume.boot.cluster_count > 0 {
-            let limit = MAX_CHAIN.min(volume.boot.cluster_count as usize);
+            let limit = volume.boot.cluster_count as usize;
             volume
                 .fat
                 .chain(device, cluster, limit)
@@ -478,7 +477,7 @@ impl VirtualFileSystem {
             device,
             &mut volume.fat,
             cluster_size,
-            MAX_CHAIN,
+            volume.boot.cluster_count as usize,
             volume.boot.cluster_count,
         ) {
             Ok(chain) if !chain.is_empty() => chain,
@@ -538,10 +537,10 @@ impl VirtualFileSystem {
             if value == 0 {
                 continue; // свободен
             }
-            // Цепочка от кластера.
+            // Цепочка от кластера: не больше числа кластеров тома (P1-10).
             let chain = volume
                 .fat
-                .chain(device, cluster, MAX_CHAIN)
+                .chain(device, cluster, volume.boot.cluster_count as usize)
                 .unwrap_or_else(|_| vec![cluster]);
             let all_unused = chain.iter().all(|&c| !occupied.contains(&c) && !seen.contains(&c));
             if !all_unused {
@@ -585,7 +584,7 @@ impl VirtualFileSystem {
             let start = lost[i];
             let chain: Vec<u32> = volume
                 .fat
-                .chain(device, start, MAX_CHAIN)
+                .chain(device, start, volume.boot.cluster_count as usize)
                 .unwrap_or_else(|_| vec![start]);
             let len = chain.len();
             for &c in &chain {
