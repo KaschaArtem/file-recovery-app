@@ -35,18 +35,21 @@ pub fn boot_checksum(region: &[u8]) -> u32 {
     sum
 }
 
-/// Проверить контрольную суммy Boot Region, начинающейся с сектора `base_sector`.
+/// Проверить контрольную суммy Boot Region, начинающейся с байтового
+/// смещения `region_offset`.
 ///
-/// Для Region на секторах 0..11 вызывается с `base_sector = 0`, для Backup
-/// (12..23) — с `base_sector = 12`.
+/// Для основного Region `region_offset` — начало тома, для Backup — начало
+/// тома плюс 12 секторов. `sector_size` — размер сектора **тома**
+/// (`boot.bytes_per_sector()`), а не размер сектора устройства и не
+/// пробуемая единица LBA (P1-11): на образе с неизвестной геометрией диска
+/// эти величины могут различаться.
 ///
-/// Сумма считается по 11 секторам Region размера `sector_size` — размер
-/// передаётся явно (P0-6: при открытии пробуются 512 и 4096, заявленный
-/// устройством размер может быть неверным), а 12-й сектор Region хранит её,
-/// повторённую на весь сектор — сверяются все 32-битные слова.
+/// Сумма считается по 11 секторам Region размера `sector_size`, а 12-й
+/// сектор Region хранит её, повторённую на весь сектор — сверяются все
+/// 32-битные слова.
 pub fn verify_boot_checksum(
     device: &mut dyn crate::device::BlockDevice,
-    base_sector: u64,
+    region_offset: u64,
     sector_size: u64,
 ) -> crate::error::IoResult<bool> {
     let sector_size = sector_size.max(VBR_MIN_SIZE as u64);
@@ -54,7 +57,7 @@ pub fn verify_boot_checksum(
     let mut buf = vec![0u8; sector_size as usize];
     for i in 0..BOOT_REGION_SECTORS {
         buf.fill(0);
-        device.read_exact_at(base_sector * sector_size + i as u64 * sector_size, &mut buf)?;
+        device.read_exact_at(region_offset + i as u64 * sector_size, &mut buf)?;
         region.extend_from_slice(&buf);
     }
     let computed = boot_checksum(&region);
@@ -63,7 +66,7 @@ pub fn verify_boot_checksum(
     // расчёте, 11 хранит результат) и повторяется на весь сектор.
     buf.fill(0);
     device.read_exact_at(
-        base_sector * sector_size + BOOT_REGION_SECTORS as u64 * sector_size,
+        region_offset + BOOT_REGION_SECTORS as u64 * sector_size,
         &mut buf,
     )?;
     Ok(buf
@@ -114,9 +117,13 @@ pub struct BootSector {
     pub sectors_per_cluster_shift: u8,
     pub number_of_fats: u8,
     pub percent_in_use: u8,
-    /// Первый сектор тома на диске (0 — superfloppy, LBA раздела — при
-    /// наличии таблицы разделов). Все смещения [`Self::cluster_offset`] и
-    /// [`Self::fat_offset_bytes`] возвращаются в абсолютных байтах диска.
+    /// Первый сектор тома на диске — **в секторах тома**
+    /// ([`Self::bytes_per_sector`]),0 для superfloppy. Вычисляется при
+    /// открытии как байтовое смещение начала тома, разделённое на размер
+    /// сектора тома: единица LBA раздела (512/4096) может отличаться от
+    /// размера сектора самого тома (P1-11). Все смещения
+    /// [`Self::cluster_offset`] и [`Self::fat_offset_bytes`] возвращаются
+    /// в абсолютных байтах диска.
     pub base_sector: u64,
 }
 

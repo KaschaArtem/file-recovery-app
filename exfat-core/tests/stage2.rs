@@ -57,13 +57,17 @@ fn parses_geometry_and_cluster_offsets() {
 
     // Контрольная сумма Main Boot Region сходится; Backup — точная копия
     // Main в тестовом образе, поэтому его сумма тоже сходится.
-    // Регионы лежат внутри раздела: base = LBA раздела.
+    // Регионы лежат внутри раздела: base = LBA раздела, смещения — в байтах.
     let base = layout.partition_lba as u64;
     let mut device = ImageFileDevice::open(&path).expect("открытие");
     let sector_size = testimg::SECTOR_SIZE as u64;
-    assert!(boot::verify_boot_checksum(&mut device, base, sector_size).expect("проверка main"));
+    let region = base * sector_size;
     assert!(
-        boot::verify_boot_checksum(&mut device, base + 12, sector_size).expect("проверка backup")
+        boot::verify_boot_checksum(&mut device, region, sector_size).expect("проверка main")
+    );
+    assert!(
+        boot::verify_boot_checksum(&mut device, region + 12 * sector_size, sector_size)
+            .expect("проверка backup")
     );
     assert_eq!(
         volume.boot.base_sector, base,
@@ -407,6 +411,64 @@ fn probe_detects_backup_when_main_vbr_destroyed() {
         "том с повреждённым основным VBR должен распознаваться по Backup"
     );
     assert_eq!(detected.serial_number, layout.volume_serial);
+
+    std::fs::remove_file(&path).ok();
+}
+
+/// P1-11: LBA раздела записан в единицах 4096, а сам том — 512-байтовый.
+///
+/// Для образов реальный размер сектора диска неизвестен, поэтому LBA
+/// пробуется и в единицах 512, и в 4096. Контрольная сумма при этом
+/// считается по `boot.bytes_per_sector()` из самого VBR, а не по пробуемой
+/// единице, и начало тома (`base_sector`) переводится в секторы тома.
+#[test]
+fn opens_partition_whose_lba_is_in_4096_byte_units() {
+    use exfat_core::device::BlockDevice;
+
+    let layout = Layout::default();
+    assert_eq!(layout.partition_lba % 8, 0, "LBA должен переводиться в 4096");
+    let mut img = layout.build();
+    // Тот же раздел, но LBA в MBR записан в единицах 4096 — так его
+    // записал бы диск с 4096-байтовыми секторами.
+    img[454..458].copy_from_slice(&(layout.partition_lba / 8).to_le_bytes());
+
+    let path = temp_image("lba_4096_units.img", &img);
+    let mut device = ImageFileDevice::open(&path).expect("открытие образа");
+    let volume = Volume::open(&mut device).expect("том должен открыться");
+
+    assert_eq!(volume.boot_source, BootSource::Main);
+    assert_eq!(
+        volume.boot.base_sector,
+        layout.partition_lba as u64,
+        "base_sector — в секторах тома, а не в единицах LBA"
+    );
+
+    // Данные читаются: hello.txt лежит в кластере 5.
+    let mut buf = [0u8; 13];
+    let read = device
+        .read_at(volume.cluster_offset(5).expect("кластер 5"), &mut buf)
+        .expect("чтение кластера");
+    assert_eq!(&buf[..read], b"Hello, exFAT!");
+
+    std::fs::remove_file(&path).ok();
+}
+
+/// P1-11: при уничтоженном основном VBR Backup Region находится через
+/// 12 секторов тома (`boot.bytes_per_sector()`), а не в единицах LBA.
+#[test]
+fn destroyed_main_opens_from_backup_when_lba_is_in_4096_units() {
+    let layout = Layout::default();
+    let mut img = layout.build();
+    img[454..458].copy_from_slice(&(layout.partition_lba / 8).to_le_bytes());
+    let base = layout.partition_lba as usize * testimg::SECTOR_SIZE;
+    img[base..base + testimg::SECTOR_SIZE].fill(0); // основной VBR уничтожен
+
+    let path = temp_image("lba_4096_backup.img", &img);
+    let mut device = ImageFileDevice::open(&path).expect("открытие образа");
+    let volume = Volume::open(&mut device).expect("том должен открыться из Backup");
+
+    assert_eq!(volume.boot_source, BootSource::Backup);
+    assert_eq!(volume.boot.base_sector, layout.partition_lba as u64);
 
     std::fs::remove_file(&path).ok();
 }

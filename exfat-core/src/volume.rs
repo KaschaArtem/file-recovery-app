@@ -131,12 +131,12 @@ fn sector_sizes_to_try(device: &dyn BlockDevice) -> Vec<u64> {
     sizes
 }
 
-/// Прочитать VBR из сектора `sector` при размере сектора `sector_size`.
+/// Прочитать VBR по байтовому смещению `offset` (буфер `read_size` байт).
 ///
 /// `None` — чтение не удалось или прочитано меньше [`boot::VBR_MIN_SIZE`].
-fn read_vbr(device: &mut dyn BlockDevice, sector: u64, sector_size: u64) -> Option<Vec<u8>> {
-    let mut buf = vec![0u8; sector_size as usize];
-    match device.read_at(sector.saturating_mul(sector_size), &mut buf) {
+fn read_vbr(device: &mut dyn BlockDevice, offset: u64, read_size: u64) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; read_size.max(boot::VBR_MIN_SIZE as u64) as usize];
+    match device.read_at(offset, &mut buf) {
         Ok(read) if read >= boot::VBR_MIN_SIZE => Some(buf),
         _ => None,
     }
@@ -153,29 +153,58 @@ pub(crate) enum BootSearch {
     NotParsed(ParseError),
 }
 
-/// Найти валидный VBR тома, начиная с сектора `base` (P0-6).
+/// Размеры сектора, с которыми пробуется Backup Region (P1-11).
+///
+/// Если основной VBR разобрался — в первую очередь его размер сектора:
+/// Backup Region лежит ровно через 12 секторов тома от начала. Далее —
+/// единица, с которой читался основной VBR, и стандартные 512/4096: для
+/// образов геометрия диска неизвестна, а LBA раздела может быть записан
+/// в любой из этих единиц.
+fn backup_sector_sizes(main: Option<u64>, unit: u64) -> Vec<u64> {
+    let mut sizes = Vec::new();
+    if let Some(size) = main {
+        sizes.push(size);
+    }
+    for size in [unit, 512, 4096] {
+        if !sizes.contains(&size) {
+            sizes.push(size);
+        }
+    }
+    sizes
+}
+
+/// Найти валидный VBR тома, начиная с сектора `base` (P0-6, P1-11).
 ///
 /// Один и тот же алгоритм используют [`Volume::open`] и [`crate::scan::probe`]:
 /// для каждого пробуемого размера сектора (512 и 4096, см.
-/// [`sector_sizes_to_try`]) сначала парсится основной VBR и проверяется
-/// сумма Main Boot Region, затем — VBR из сектора `base + 12` (Backup Boot
-/// Region). Геометрия возвращается из того VBR, который прошёл проверку: при
-/// [`BootSource::Backup`] — из backup, а не из основного; `base_sector`
-/// всегда равен `base` (началу тома, а не Backup Region).
+/// [`sector_sizes_to_try`]) LBA кандидата переводится в байты этой
+/// единицей — так для образов пробуется и 512, и 4096; затем парсится
+/// основной VBR и проверяется сумма Main Boot Region **по размеру сектора
+/// самого тома** (`boot.bytes_per_sector()`), затем — VBR из Backup Region
+/// (через 12 секторов тома от начала). Геометрия возвращается из того VBR,
+/// который прошёл проверку: при [`BootSource::Backup`] — из backup, а не из
+/// основного; `base_sector` всегда — начало тома в секторах тома (а не в
+/// единицах LBA и не Backup Region).
 pub(crate) fn find_boot(device: &mut dyn BlockDevice, base: u64) -> BootSearch {
     let mut any_parsed = false;
     let mut last_error: Option<ParseError> = None;
 
-    for sector_size in sector_sizes_to_try(device) {
-        // Основной Boot Region (секторы base..base+11).
-        if let Some(vbr) = read_vbr(device, base, sector_size) {
+    for unit in sector_sizes_to_try(device) {
+        // Начало тома: LBA кандидата в пробуемой единице (P1-11).
+        let start = base.saturating_mul(unit);
+
+        // Основной Boot Region (секторы base..base+11 тома).
+        let mut main_sector_size: Option<u64> = None;
+        if let Some(vbr) = read_vbr(device, start, unit) {
             match BootSector::parse(&vbr) {
                 Ok(mut boot) => {
                     any_parsed = true;
-                    if boot::verify_boot_checksum(device, base, sector_size).unwrap_or(false) {
-                        boot.base_sector = base;
+                    let sector_size = u64::from(boot.bytes_per_sector());
+                    if boot::verify_boot_checksum(device, start, sector_size).unwrap_or(false) {
+                        boot.base_sector = start / sector_size;
                         return BootSearch::Found(boot, BootSource::Main);
                     }
+                    main_sector_size = Some(sector_size);
                 }
                 Err(e) => {
                     last_error.get_or_insert(e);
@@ -184,13 +213,18 @@ pub(crate) fn find_boot(device: &mut dyn BlockDevice, base: u64) -> BootSearch {
         }
 
         // Фоллбэк на Backup Boot Region: читается и парсится собственный VBR
-        // сектора base + 12 — его геометрия и становится геометрией тома.
-        if let Some(vbr) = read_vbr(device, base + 12, sector_size) {
+        // через 12 секторов тома — его геометрия и становится геометрией тома.
+        for sector_size in backup_sector_sizes(main_sector_size, unit) {
+            let backup = start + 12 * sector_size;
+            let Some(vbr) = read_vbr(device, backup, sector_size) else {
+                continue;
+            };
             match BootSector::parse(&vbr) {
                 Ok(mut boot) => {
                     any_parsed = true;
-                    if boot::verify_boot_checksum(device, base + 12, sector_size).unwrap_or(false) {
-                        boot.base_sector = base;
+                    let b = u64::from(boot.bytes_per_sector());
+                    if boot::verify_boot_checksum(device, backup, b).unwrap_or(false) {
+                        boot.base_sector = start / b;
                         return BootSearch::Found(boot, BootSource::Backup);
                     }
                 }
