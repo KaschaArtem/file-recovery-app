@@ -271,3 +271,61 @@ fn used_names_prevent_overwrite_in_target() {
     let _ = std::fs::remove_dir_all(&out);
     std::fs::remove_file(&fx.path).ok();
 }
+
+/// P1-12: ValidDataLength (Stream Extension, смещение 8) определяет
+/// достоверную часть файла. Байты за ним пишутся нулями, но размер
+/// файла остаётся равным `DataLength`.
+#[test]
+fn zeroes_bytes_beyond_valid_data_length() {
+    let layout = Layout::default();
+    let mut img = layout.build();
+
+    // hello.txt: ValidDataLength = 5 при DataLength = 13 — файл «дописан»
+    // не полностью, оставшиеся байты на диске недостоверны.
+    let root = layout
+        .cluster_offset(layout.root_cluster)
+        .expect("смещение корня") as usize;
+    let mut patched = false;
+    for e in img[root..root + 4096].as_chunks_mut::<32>().0 {
+        let first = u32::from_le_bytes([e[20], e[21], e[22], e[23]]);
+        // Stream Extension (0x40) активной записи — со старшим битом (0xC0).
+        if e[0] & 0x7F == 0x40 && first == 5 {
+            e[8..16].copy_from_slice(&5u64.to_le_bytes());
+            patched = true;
+        }
+    }
+    assert!(patched, "Stream Extension hello.txt не найден");
+
+    let path = {
+        let mut p = std::env::temp_dir();
+        p.push(format!("exfat_stage4_valid_len_{}.img", std::process::id()));
+        p
+    };
+    std::fs::write(&path, &img).expect("запись образа");
+
+    let mut device = ImageFileDevice::open(&path).expect("открытие");
+    let mut volume = Volume::open(&mut device).expect("том");
+    let fs = VirtualFileSystem::build(&mut volume, &mut device).expect("VFS");
+
+    let indices = indices_of(&fs, &["hello.txt"]);
+    assert_eq!(indices.len(), 1);
+    assert_eq!(
+        fs.nodes[indices[0]].valid_data_length, 5,
+        "ValidDataLength читается со смещения 8 Stream Extension"
+    );
+
+    let out = out_dir("valid_len");
+    let report = batch_recover(&fs, &mut device, &mut volume, &indices, &path.display().to_string(), &out);
+    assert_eq!(report.success_count(), 1, "отчёт: {}", report.to_text());
+
+    let data = std::fs::read(out.join("hello.txt")).expect("восстановленный файл");
+    assert_eq!(data.len(), 13, "размер файла = DataLength");
+    assert_eq!(&data[..5], b"Hello", "достоверная часть сохраняется");
+    assert!(
+        data[5..].iter().all(|&b| b == 0),
+        "байты за ValidDataLength должны быть нулями: {data:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::remove_file(&path).ok();
+}

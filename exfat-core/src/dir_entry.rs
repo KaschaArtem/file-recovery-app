@@ -102,6 +102,10 @@ pub struct FileNode {
     pub deleted: bool,
     pub first_cluster: u32,
     pub data_length: u64,
+    /// Достоверная длина данных (Stream Extension, смещение 8) — байты за
+    /// ней на диске неопределены и при восстановлении пишутся нулями
+    /// (P1-12). Всегда ≤ [`Self::data_length`].
+    pub valid_data_length: u64,
     /// Данные записаны последовательно (NoFatChain) — цепочка вычисляется.
     pub no_fat_chain: bool,
     pub is_directory: bool,
@@ -168,6 +172,7 @@ struct PendingFile {
     deleted: bool,
     first_cluster: u32,
     data_length: u64,
+    valid_data_length: u64,
     no_fat_chain: bool,
 }
 
@@ -190,6 +195,7 @@ impl State {
                 deleted: false,
                 first_cluster: 0,
                 data_length: 0,
+                valid_data_length: 0,
                 no_fat_chain: false,
             },
         }
@@ -231,6 +237,7 @@ pub fn parse_entries(raw: &[u8]) -> Vec<FileNode> {
                     deleted,
                     first_cluster: 0,
                     data_length: 0,
+                    valid_data_length: 0,
                     no_fat_chain: false,
                 });
             }
@@ -249,6 +256,10 @@ pub fn parse_entries(raw: &[u8]) -> Vec<FileNode> {
                     // невозможно восстановить.
                     file.first_cluster = le_u32_at(entry, 20);
                     file.data_length = le_u64_at(entry, 24);
+                    // ValidDataLength @8 (P1-12): граница достоверных данных.
+                    // За пределами DataLength поле не имеет смысла —
+                    // обрезаем, чтобы не читать мусор из соседних полей.
+                    file.valid_data_length = le_u64_at(entry, 8).min(file.data_length);
                     // Флаги атрибутов живут в File Entry; если файл удалён,
                     // флаг удаления наследуется от File Entry.
                     state = State::GotStream(file);
@@ -296,6 +307,7 @@ impl PendingFile {
             deleted: self.deleted,
             first_cluster: self.first_cluster,
             data_length: self.data_length,
+            valid_data_length: self.valid_data_length,
             no_fat_chain: self.no_fat_chain,
             is_directory,
             parent: None,
@@ -588,6 +600,7 @@ mod tests {
             deleted: true,
             first_cluster,
             data_length,
+            valid_data_length: data_length,
             no_fat_chain,
             is_directory: false,
             parent: None,

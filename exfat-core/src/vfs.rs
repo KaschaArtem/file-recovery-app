@@ -115,6 +115,7 @@ impl VirtualFileSystem {
             deleted: false,
             first_cluster: root_cluster,
             data_length: 0,
+            valid_data_length: 0,
             no_fat_chain: true,
             is_directory: true,
             parent: None,
@@ -239,6 +240,7 @@ impl VirtualFileSystem {
                     deleted: true,
                     first_cluster: 0,
                     data_length: 0,
+                    valid_data_length: 0,
                     no_fat_chain: true,
                     is_directory: true,
                     parent: Some(self.root),
@@ -287,6 +289,9 @@ impl VirtualFileSystem {
                 deleted: true,
                 first_cluster: file.first_cluster,
                 data_length: file.data_length,
+                // Карвинг не знает ValidDataLength — весь объём считается
+                // достоверным (P1-12).
+                valid_data_length: file.data_length,
                 // Карвинг всегда ограничен одним свободным прогоном.
                 no_fat_chain: true,
                 is_directory: false,
@@ -567,6 +572,7 @@ impl VirtualFileSystem {
             deleted: true,
             first_cluster: 0,
             data_length: 0,
+            valid_data_length: 0,
             no_fat_chain: true,
             is_directory: true,
             parent: Some(self.root),
@@ -607,6 +613,9 @@ impl VirtualFileSystem {
                 deleted: true,
                 first_cluster: start,
                 data_length: len as u64 * cluster_size,
+                // Потерянная цепочка: ValidDataLength неизвестен — весь
+                // объём считается достоверным (P1-12).
+                valid_data_length: len as u64 * cluster_size,
                 no_fat_chain: false,
                 is_directory: false,
                 parent: Some(lost_dir_index),

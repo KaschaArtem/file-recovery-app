@@ -462,7 +462,9 @@ impl<'a> RecoveryEngine<'a> {
         };
 
         let expected = node.data_length;
-        let (written, damaged, failure) = self.copy_clusters(&clusters, expected, file);
+        // P1-12: байты за ValidDataLength на диске недостоверны.
+        let valid = node.valid_data_length.min(expected);
+        let (written, damaged, failure) = self.copy_clusters(&clusters, expected, valid, file);
 
         // Пустой результат при полном отказе — удаляем файл-заглушку
         // (файл создан нами через `create_new` выше).
@@ -511,6 +513,9 @@ impl<'a> RecoveryEngine<'a> {
     /// При ошибке чтения блока сектора читаются поштучно; сбойные сектора
     /// записываются нулями, файл помечается повреждённым, чтение продолжается.
     ///
+    /// Байты начиная с `valid` (ValidDataLength, P1-12) заменяются нулями:
+    /// за границей достоверных данных на диске может лежать что угодно.
+    ///
     /// `file` должен быть открыт на запись вызывающим кодом (см.
     /// `create_new` в [`Self::recover_node`]).
     ///
@@ -519,6 +524,7 @@ impl<'a> RecoveryEngine<'a> {
         &mut self,
         clusters: &[u32],
         expected: u64,
+        valid: u64,
         file: fs::File,
     ) -> (u64, bool, Option<RecoveryFailure>) {
         let cluster_size = self.volume.cluster_size as usize;
@@ -582,6 +588,15 @@ impl<'a> RecoveryEngine<'a> {
                 }
             }
 
+            // P1-12: байты за ValidDataLength на диске недостоверны —
+            // пишем нули, размер файла при этом не уменьшается.
+            if valid < expected {
+                let zero_from = valid.saturating_sub(written) as usize;
+                if zero_from < buf.len() {
+                    buf[zero_from..].fill(0);
+                }
+            }
+
             if let Err(e) = writer.write_all(&buf) {
                 let _ = writer.flush();
                 return (
@@ -590,8 +605,7 @@ impl<'a> RecoveryEngine<'a> {
                     Some(RecoveryFailure::TargetWrite(e.to_string())),
                 );
             }
-            written += chunk_len as u64;
-        }
+            written += chunk_len as u64;        }
 
         if let Err(e) = writer.flush() {
             return (
@@ -1087,6 +1101,7 @@ mod tests {
             deleted: true,
             first_cluster: 5,
             data_length: 13,
+            valid_data_length: 13,
             no_fat_chain: true,
             is_directory: false,
             parent: None,
@@ -1224,6 +1239,7 @@ mod tests {
             deleted: true,
             first_cluster: 10,
             data_length: crate::testimg::CLUSTER_SIZE as u64 * 2,
+            valid_data_length: crate::testimg::CLUSTER_SIZE as u64 * 2,
             no_fat_chain: false,
             is_directory: false,
             parent: None,
@@ -1282,6 +1298,7 @@ mod tests {
             deleted: true,
             first_cluster: 6,
             data_length: crate::testimg::CLUSTER_SIZE as u64 * 2,
+            valid_data_length: crate::testimg::CLUSTER_SIZE as u64 * 2,
             no_fat_chain: false,
             is_directory: false,
             parent: None,
@@ -1347,6 +1364,7 @@ mod tests {
             deleted: true,
             first_cluster: 10,
             data_length: crate::testimg::CLUSTER_SIZE as u64 * 5,
+            valid_data_length: crate::testimg::CLUSTER_SIZE as u64 * 5,
             no_fat_chain: true,
             is_directory: false,
             parent: None,
