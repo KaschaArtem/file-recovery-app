@@ -77,8 +77,65 @@ fn recovers_active_file_with_fat_and_nofatchain() {
     // Содержимое восстановлено точно.
     let hello = std::fs::read(out.join("hello.txt")).expect("hello.txt");
     assert_eq!(hello, b"Hello, exFAT!");
-    let report_txt = std::fs::read(out.join("report.txt")).expect("report.txt");
+    // report.txt лежит в подкаталоге docs (P3-1: структура папок).
+    let report_txt = std::fs::read(out.join("docs").join("report.txt")).expect("docs/report.txt");
     assert_eq!(report_txt, b"Quarterly report.");
+
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::remove_file(&fx.path).ok();
+}
+
+/// P3-1: структура папок сохраняется при восстановлении: файлы лежат
+/// в целевом дереве по своему пути в источнике, компоненты путей
+/// санитизируются, пустые каталоги создаются тоже.
+#[test]
+fn preserves_directory_structure() {
+    let mut fx = fixture("struct.img");
+    let out = out_dir("struct");
+
+    let hello = indices_of(&fx.fs, &["hello.txt"]);
+    let report = indices_of(&fx.fs, &["report.txt"]);
+    let docs = fx
+        .fs
+        .children_of(fx.fs.root)
+        .find(|n| n.name == "docs")
+        .expect("каталог docs")
+        .index;
+    let indices = vec![hello[0], report[0], docs];
+
+    let rep = batch_recover(&fx.fs, &mut fx.device, &mut fx.volume, &indices, &fx.path, &out);
+
+    // Каталог в отчёт результатов не входит, файлы — восстановлены.
+    assert_eq!(rep.success_count(), 2, "отчёт: {}", rep.to_text());
+
+    // Файлы лежат по путям источника.
+    assert!(out.join("hello.txt").is_file(), "hello.txt — в корне");
+    let nested = out.join("docs").join("report.txt");
+    assert!(nested.is_file(), "report.txt должен лежать в docs/");
+    assert!(
+        !out.join("report.txt").exists(),
+        "плоской копии report.txt быть не должно"
+    );
+    assert_eq!(std::fs::read(&nested).expect("чтение"), b"Quarterly report.");
+    // Каталог docs создан как структура.
+    assert!(out.join("docs").is_dir(), "каталог docs должен существовать");
+
+    // В отчёте — путь относительно целевой папки, открывающийся от неё.
+    let file_result = rep
+        .results
+        .iter()
+        .find(|r| r.source_path == "/docs/report.txt")
+        .expect("результат report.txt в отчёте");
+    let rel = Path::new(&file_result.target_name);
+    assert!(
+        rel.components().count() >= 2,
+        "target_name должен содержать каталог docs: {:?}",
+        file_result.target_name
+    );
+    assert!(
+        out.join(&file_result.target_name).is_file(),
+        "путь из отчёта должен открываться от целевой папки"
+    );
 
     let _ = std::fs::remove_dir_all(&out);
     std::fs::remove_file(&fx.path).ok();

@@ -9,7 +9,7 @@
 //! * пакетное восстановление с детальным отчётом (`RecoveryReport`), которое
 //!   не прерывается при частичных ошибках.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::Write;
@@ -62,7 +62,8 @@ impl fmt::Display for RecoveryFailure {
 pub struct FileResult {
     /// Путь в дереве (например `/docs/report.txt`).
     pub source_path: String,
-    /// Имя файла в целевой директории.
+    /// Путь файла относительно целевой папки (включая каталоги источника,
+    /// например `docs/report.txt`) — P3-1: структура папок сохраняется.
     pub target_name: String,
     pub bytes_written: u64,
     pub bytes_expected: u64,
@@ -765,6 +766,18 @@ fn split_name(name: &str) -> (String, String) {
     }
 }
 
+/// Относительный путь узла в целевом дереве: компоненты пути источника
+/// санитизируются **по отдельности** ([`sanitize_file_name`]) — `..`, `.`,
+/// пустые и запрещённые компоненты не могут вывести запись за пределы
+/// целевой папки (P3-1: структура папок).
+fn sanitized_relative_path(source_path: &str) -> PathBuf {
+    source_path
+        .split('/')
+        .filter(|c| !c.is_empty())
+        .map(sanitize_file_name)
+        .collect()
+}
+
 /// Пакетное восстановление выбранных узлов.
 ///
 /// Не прерывается при ошибках: каждый файл обрабатывается независимо,
@@ -782,6 +795,12 @@ pub fn batch_recover(
 
 /// Пакетное восстановление с отчётом о прогрессе: `progress(done, total)`
 /// вызывается после каждого обработанного файла.
+///
+/// P3-1: структура папок сохраняется — каждый файл лежит в целевой
+/// папке по своему пути в источнике (`/docs/report.txt` →
+/// `target/docs/report.txt`), каталоги источника (включая пустые)
+/// создаются в целевом дереве. Имена в [`FileResult::target_name`]
+/// относятся к целевой папке и открываются от неё же.
 pub fn batch_recover_with(
     fs: &VirtualFileSystem,
     device: &mut dyn BlockDevice,
@@ -795,22 +814,43 @@ pub fn batch_recover_with(
         results: Vec::new(),
         target_dir: target_dir.to_path_buf(),
     };
-    let mut used_names = HashSet::new();
+    // Занятые имена — отдельно на каждый каталог: одно и то же имя в
+    // разных папках конфликта не создаёт.
+    let mut used_names: HashMap<PathBuf, HashSet<String>> = HashMap::new();
     let mut engine = RecoveryEngine::new(device, volume);
     let total = indices.len();
     let mut done = 0usize;
+    // Цель на сканируемом томе: каталоги источника не создаём (запись
+    // на источник запрещена); файлы и так получат SameVolume.
+    let target_blocked = target_on_source_volume(target_dir, device_path);
 
     for &index in indices {
         let node = match fs.nodes.get(index) {
             Some(n) => n.clone(),
             None => continue,
         };
-        if node.is_directory {
-            continue; // каталоги создаются при восстановлении содержимого
-        }
         let source_path = fs.path_of(index);
-        let result =
-            engine.recover_node(&node, device_path, &source_path, target_dir, &mut used_names);
+        let rel = sanitized_relative_path(&source_path);
+
+        if node.is_directory {
+            // Каталог создаётся даже пустым — структура папок сохраняется.
+            if !target_blocked {
+                let _ = fs::create_dir_all(target_dir.join(&rel));
+            }
+            continue;
+        }
+
+        let parent = rel.parent().map(Path::to_path_buf).unwrap_or_default();
+        let dir = target_dir.join(&parent);
+        let used = used_names.entry(parent.clone()).or_default();
+        let mut result =
+            engine.recover_node(&node, device_path, &source_path, &dir, used);
+        // В отчёте путь относительно целевой папки (с каталогами).
+        if !result.target_name.is_empty() {
+            let mut full = parent;
+            full.push(&result.target_name);
+            result.target_name = full.to_string_lossy().into_owned();
+        }
         report.results.push(result);
         done += 1;
         progress(done, total);
