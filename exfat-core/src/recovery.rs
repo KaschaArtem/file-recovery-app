@@ -70,6 +70,9 @@ pub struct FileResult {
     pub bytes_expected: u64,
     /// Файл был частично повреждён, но данные записаны.
     pub damaged: bool,
+    /// FAT-цепочка оказалась короче `data_length` (FAT обрезана) — файл
+    /// читался как непрерывный от `first_cluster` (P1-9).
+    pub contiguous_fallback: bool,
     pub failure: Option<RecoveryFailure>,
 }
 
@@ -124,10 +127,15 @@ impl RecoveryReport {
             out.push_str(&format!("[{mark}] {}\n", r.source_path));
             if r.is_success() {
                 out.push_str(&format!(
-                    "      → {} ({} bytes{})\n",
+                    "      → {} ({} bytes{}{})\n",
                     r.target_name,
                     r.bytes_written,
-                    if r.damaged { ", partially damaged" } else { "" }
+                    if r.damaged { ", partially damaged" } else { "" },
+                    if r.contiguous_fallback {
+                        ", short FAT chain: read contiguous"
+                    } else {
+                        ""
+                    }
                 ));
             } else if let Some(reason) = &r.failure {
                 out.push_str(&format!("      reason: {reason}\n"));
@@ -342,6 +350,7 @@ impl<'a> RecoveryEngine<'a> {
                 bytes_written: 0,
                 bytes_expected: 0,
                 damaged: false,
+                contiguous_fallback: false,
                 failure: Some(RecoveryFailure::NoData),
             };
         }
@@ -353,6 +362,7 @@ impl<'a> RecoveryEngine<'a> {
                 bytes_written: 0,
                 bytes_expected: 0,
                 damaged: false,
+                contiguous_fallback: false,
                 failure: Some(RecoveryFailure::SameVolume),
             };
         }
@@ -364,6 +374,7 @@ impl<'a> RecoveryEngine<'a> {
                 bytes_written: 0,
                 bytes_expected: 0,
                 damaged: false,
+                contiguous_fallback: false,
                 failure: Some(RecoveryFailure::NoData),
             };
         }
@@ -376,12 +387,13 @@ impl<'a> RecoveryEngine<'a> {
                 bytes_written: 0,
                 bytes_expected: node.data_length,
                 damaged: false,
+                contiguous_fallback: false,
                 failure: Some(RecoveryFailure::TargetWrite(e.to_string())),
             };
         }
 
         // Цепочка кластеров: последовательно (NoFatChain) или по FAT.
-        let clusters = match self.clusters_for(node) {
+        let mut clusters = match self.clusters_for(node) {
             Ok(c) if !c.is_empty() => c,
             Ok(_) => {
                 return FileResult {
@@ -390,6 +402,7 @@ impl<'a> RecoveryEngine<'a> {
                     bytes_written: 0,
                     bytes_expected: node.data_length,
                     damaged: false,
+                    contiguous_fallback: false,
                     failure: Some(RecoveryFailure::BrokenChain(
                         "empty chain with non-zero length".to_string(),
                     )),
@@ -402,10 +415,24 @@ impl<'a> RecoveryEngine<'a> {
                     bytes_written: 0,
                     bytes_expected: node.data_length,
                     damaged: false,
+                    contiguous_fallback: false,
                     failure: Some(RecoveryFailure::BrokenChain(e.to_string())),
                 }
             }
         };
+
+        // P1-9: FAT-цепочка короче data_length (FAT обрезана/битая) —
+        // читаем файл как непрерывный от first_cluster и помечаем это
+        // в отчёте.
+        let mut contiguous_fallback = false;
+        let needed = node.data_length.div_ceil(self.volume.cluster_size.max(1));
+        if !node.no_fat_chain && (clusters.len() as u64) < needed {
+            let contiguous = self.contiguous_clusters(node.first_cluster, needed);
+            if !contiguous.is_empty() {
+                clusters = contiguous;
+                contiguous_fallback = true;
+            }
+        }
 
         // Уникальное имя в целевом каталоге (санитизировано, не существует).
         let target_name = unique_name(target_dir, &node.name, used_names);
@@ -427,6 +454,7 @@ impl<'a> RecoveryEngine<'a> {
                     bytes_written: 0,
                     bytes_expected: node.data_length,
                     damaged: false,
+                    contiguous_fallback: false,
                     failure: Some(RecoveryFailure::TargetWrite(e.to_string())),
                 };
             }
@@ -445,6 +473,7 @@ impl<'a> RecoveryEngine<'a> {
                 bytes_written: 0,
                 bytes_expected: expected,
                 damaged,
+                contiguous_fallback,
                 failure,
             };
         }
@@ -455,8 +484,24 @@ impl<'a> RecoveryEngine<'a> {
             bytes_written: written,
             bytes_expected: expected,
             damaged,
+            contiguous_fallback,
             failure,
         }
+    }
+
+    /// Непрерывная цепочка от `first_cluster` длиной `needed` кластеров,
+    /// не выходящая за край кластерной кучи `2..=cluster_count + 1` (P1-9).
+    ///
+    /// Пустая, если `first_cluster` сам вне кучи — тогда вызывающий
+    /// оставляет исходную цепочку.
+    fn contiguous_clusters(&self, first_cluster: u32, needed: u64) -> Vec<u32> {
+        let last_valid = self.volume.boot.cluster_count.saturating_add(1);
+        if first_cluster < 2 || first_cluster > last_valid {
+            return Vec::new();
+        }
+        let by_heap = u64::from(last_valid - first_cluster) + 1;
+        let n = needed.min(by_heap) as u32;
+        (0..n).map(|i| first_cluster + i).collect()
     }
 
     /// Последовательное копирование кластеров в открытый файл с посекторным
@@ -1074,6 +1119,7 @@ mod tests {
                     bytes_written: 10,
                     bytes_expected: 10,
                     damaged: false,
+                    contiguous_fallback: false,
                     failure: None,
                 },
                 FileResult {
@@ -1082,6 +1128,7 @@ mod tests {
                     bytes_written: 0,
                     bytes_expected: 5,
                     damaged: false,
+                    contiguous_fallback: false,
                     failure: Some(RecoveryFailure::Overwritten),
                 },
             ],
@@ -1214,6 +1261,56 @@ mod tests {
             data[4096 + 1024..].iter().all(|&b| b == 0xBB),
             "остальные сектора кластера 11 читаются"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// P1-9: FAT-цепочка короче `data_length` (FAT обрезана) — файл
+    /// читается как непрерывный от `first_cluster`, и это помечается
+    /// в отчёте (`contiguous_fallback`).
+    #[test]
+    fn short_fat_chain_reads_contiguous_and_marks_report() {
+        let (base, img_path, mut device, mut volume, out) = recovery_fixture("short_chain");
+        fs::create_dir_all(&out).expect("out");
+
+        // deleted.docx: кластер 6, FAT[6] = EOC — цепочка из одного
+        // кластера, но data_length требует 2 кластера.
+        let node = FileNode {
+            name: "deleted.docx".to_string(),
+            attributes: 0x20,
+            deleted: true,
+            first_cluster: 6,
+            data_length: crate::testimg::CLUSTER_SIZE as u64 * 2,
+            no_fat_chain: false,
+            is_directory: false,
+            parent: None,
+            children: Vec::new(),
+            index: 0,
+            status: crate::vfs::RecoveryStatus::PartiallyOverwritten,
+        };
+
+        let mut used = HashSet::new();
+        let result = RecoveryEngine::new(&mut device, &mut volume).recover_node(
+            &node,
+            &img_path.display().to_string(),
+            "/deleted.docx",
+            &out,
+            &mut used,
+        );
+
+        assert!(result.is_success(), "{:?}", result.failure);
+        assert_eq!(
+            result.bytes_written,
+            crate::testimg::CLUSTER_SIZE as u64 * 2,
+            "непрерывное чтение от first_cluster закрывает весь data_length"
+        );
+        assert!(
+            result.contiguous_fallback,
+            "короткая FAT-цепочка должна быть помечена в отчёте"
+        );
+
+        let data = fs::read(out.join(&result.target_name)).expect("восстановленный файл");
+        assert_eq!(data.len(), crate::testimg::CLUSTER_SIZE * 2);
 
         let _ = fs::remove_dir_all(&base);
     }

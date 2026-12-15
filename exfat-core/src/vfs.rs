@@ -486,10 +486,18 @@ impl VirtualFileSystem {
         };
 
         let free = chain.iter().filter(|&&c| volume.bitmap.is_free(c)).count();
-        match free {
+        let status = match free {
             0 => RecoveryStatus::Overwritten,
             n if n == chain.len() => RecoveryStatus::Intact,
             _ => RecoveryStatus::PartiallyOverwritten,
+        };
+        // P1-9: цепочка короче data_length (FAT обрезана) — данных файла
+        // может не хватать, статус не выше PartiallyOverwritten.
+        let needed = node.data_length.div_ceil(cluster_size.max(1));
+        if status == RecoveryStatus::Intact && (chain.len() as u64) < needed {
+            RecoveryStatus::PartiallyOverwritten
+        } else {
+            status
         }
     }
 

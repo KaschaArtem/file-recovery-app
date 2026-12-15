@@ -552,6 +552,7 @@ mod tests {
                     bytes_written: 13,
                     bytes_expected: 13,
                     damaged: false,
+                    contiguous_fallback: false,
                     failure: None,
                 },
                 FileResult {
@@ -560,6 +561,7 @@ mod tests {
                     bytes_written: 0,
                     bytes_expected: 1024,
                     damaged: false,
+                    contiguous_fallback: false,
                     failure: Some(RecoveryFailure::Overwritten),
                 },
             ],

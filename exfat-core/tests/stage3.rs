@@ -112,6 +112,57 @@ fn estimates_recovery_status_from_bitmap() {
     std::fs::remove_file(&path).ok();
 }
 
+/// P1-9: FAT-цепочка короче DataLength (FAT обрезана) — статус файла
+/// не выше `PartiallyOverwritten`, а не `Intact`.
+#[test]
+fn short_fat_chain_is_not_intact() {
+    let layout = Layout::default();
+    let mut img = layout.build();
+
+    // P1-9: у deleted.docx (кластер 6, FAT[6] = EOC) выключаем флаг
+    // NoFatChain и увеличиваем DataLength до 2 кластеров — цепочка по FAT
+    // [6] окажется короче needed = 2.
+    let root_off = layout
+        .cluster_offset(layout.root_cluster)
+        .expect("смещение корня") as usize;
+    let mut patched = false;
+    for e in img[root_off..root_off + 4096].as_chunks_mut::<32>().0 {
+        let first = u32::from_le_bytes([e[20], e[21], e[22], e[23]]);
+        if e[0] == 0x40 && first == 6 {
+            e[1] &= !0x02; // GeneralSecondaryFlags: снять NoFatChain
+            e[24..32].copy_from_slice(&(2u64 * 4096).to_le_bytes());
+            patched = true;
+        }
+    }
+    assert!(patched, "Stream Extension deleted.docx не найден");
+
+    let path = {
+        let mut p = std::env::temp_dir();
+        p.push(format!("exfat_stage3_{}_short_chain.img", std::process::id()));
+        p
+    };
+    std::fs::write(&path, &img).expect("запись образа");
+
+    let mut device = ImageFileDevice::open(&path).expect("открытие образа");
+    let mut volume = Volume::open(&mut device).expect("открытие тома");
+    let fs = VirtualFileSystem::build(&mut volume, &mut device).expect("построение VFS");
+
+    let docx = fs
+        .all_files()
+        .find(|n| n.name == "deleted.docx")
+        .expect("deleted.docx");
+    assert!(docx.deleted);
+    assert_eq!(docx.data_length, 8192, "DataLength должен быть исправлен");
+    assert!(!docx.no_fat_chain, "тест требует цепочку по FAT");
+    assert_eq!(
+        docx.status,
+        RecoveryStatus::PartiallyOverwritten,
+        "цепочка [6] короче needed=2 — файл не может быть Intact"
+    );
+
+    std::fs::remove_file(&path).ok();
+}
+
 #[test]
 fn finds_orphaned_chains_in_lost_files() {
     let (path, fs) = build_fs("lost.img");
