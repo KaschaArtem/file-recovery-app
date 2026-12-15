@@ -77,7 +77,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         // списка, — кнопка «Открыть», рамка открытия образа, совет — уходило
         // за нижний край окна. Ограничиваем высоту списка, оставляя место
         // блокам под ним; при коротком списке он сжимается до содержимого.
-        const BELOW_LIST: f32 = 240.0;
+        const BELOW_LIST: f32 = 290.0;
         let list_height = (ui.available_height() - BELOW_LIST).max(120.0);
 
         egui::ScrollArea::vertical()
@@ -179,6 +179,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         if !reason.is_empty() {
             ui.weak(reason.as_str());
         }
+
+        // Галочка карвинга: без неё сканирование только читает дерево
+        // файлов, сигнатуры в свободном пространстве не ищутся. Флаг
+        // читается в start_scan — им же открываются двойной клик и
+        // «Open disk image…».
+        ui.add_space(6.0);
+        ui.checkbox(
+            &mut app.carve,
+            "Carving — search for file signatures in free space",
+        );
+        ui.weak("Adds found files to the $CarvedFiles folder.");
 
         if let Some(index) = open_request {
             if let Some(device) = app.devices.get(index) {

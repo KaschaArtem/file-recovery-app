@@ -71,6 +71,10 @@ pub struct App {
     /// выбора файла. Обновляется каждый кадр из `eframe::Frame`.
     pub native_hwnd: usize,
     pub notice: Option<String>,
+    /// Флажок «Carving» на экране выбора диска (под большой кнопкой Open):
+    /// искать сигнатуры JPEG/PNG/PDF/ZIP в свободном пространстве при
+    /// сканировании (папка $CarvedFiles).
+    pub carve: bool,
 
     // --- Сканирование ---
     pub scan_rx: Option<Receiver<ScanMsg>>,
@@ -124,6 +128,7 @@ impl App {
             selected_device: None,
             native_hwnd: 0,
             notice: None,
+            carve: true,
             scan_rx: None,
             scanning: false,
             scan_stage: String::new(),
@@ -159,9 +164,9 @@ impl App {
         self.session = None;
         self.checked.clear();
 
-        // Carving включён всегда: поиск по сигнатурам в свободном
-        // пространстве — штатный режим работы (папка $CarvedFiles).
-        scan_thread::spawn(path, kind, true, tx);
+        // Карвинг — только по флажку с экрана выбора диска: без него
+        // сканирование лишь читает дерево файлов ($CarvedFiles не будет).
+        scan_thread::spawn(path, kind, self.carve, tx);
     }
 
     /// Начать фоновое восстановление отмеченных файлов.
@@ -628,6 +633,63 @@ mod tests {
             .iter()
             .any(|n| n.is_directory && n.name == exfat_core::vfs::CARVED_FILES_DIR);
         assert!(!has_carved, "без карвинга папки $CarvedFiles быть не должно");
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Дождаться завершения сканирования, запущенного `App::start_scan`.
+    fn scan_via_app(app: &mut App, ctx: &egui::Context) -> Session {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.scanning {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "сканирование не завершилось: {}",
+                app.scan_stage
+            );
+            app.poll(ctx);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        match app.session.take() {
+            Some(session) => session,
+            None => panic!("сканирование не удалось: {:?}", app.notice),
+        }
+    }
+
+    /// Карвинг запускается только при выставленном флажке `App::carve`
+    /// (галочка на экране выбора диска под большой кнопкой Open).
+    #[test]
+    fn start_scan_carving_follows_flag() {
+        let path = temp_image("carve_flag.img");
+        let ctx = egui::Context::default();
+        let mut app = App::new_headless();
+        app.devices_rx = None;
+
+        // По умолчанию флажок установлен — прежнее поведение сохраняется.
+        assert!(app.carve, "карвинг должен быть включён по умолчанию");
+
+        // Флаг снят: дерево читается, сигнатуры в свободном пространстве
+        // не ищутся.
+        app.carve = false;
+        app.start_scan(path.clone(), exfat_core::scan::DeviceKind::Image);
+        let session = scan_via_app(&mut app, &ctx);
+        let has_carved = session
+            .fs
+            .nodes
+            .iter()
+            .any(|n| n.is_directory && n.name == exfat_core::vfs::CARVED_FILES_DIR);
+        assert!(!has_carved, "без флага папки $CarvedFiles быть не должно");
+
+        // Флаг установлен: карвинг находит JPEG и PNG.
+        app.carve = true;
+        app.start_scan(path.clone(), exfat_core::scan::DeviceKind::Image);
+        let session = scan_via_app(&mut app, &ctx);
+        let carved = session
+            .fs
+            .nodes
+            .iter()
+            .find(|n| n.is_directory && n.name == exfat_core::vfs::CARVED_FILES_DIR)
+            .expect("папка $CarvedFiles при выставленном флаге");
+        assert_eq!(carved.children.len(), 2, "ожидались JPEG и PNG");
 
         std::fs::remove_file(&path).ok();
     }
