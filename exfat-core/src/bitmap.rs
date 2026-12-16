@@ -1,11 +1,4 @@
-//! Allocation Bitmap — битовая карта занятости кластеров тома exFAT.
-//!
-//! По спецификации бит `N` карты соответствует кластеру `N + 2`: кластеры
-//! 0 и 1 зарезервированы и картой не покрываются (Linux:
-//! `CLUSTER_TO_BITMAP_ENT = clu - 2`). `1` — кластер выделен (занят),
-//! `0` — свободен. Карта нужна для оценки целостности удаляемых файлов:
-//! если кластеры удалённого файла снова помечены как занятые — данные
-//! перезаписаны.
+//! Битовая карта занятости кластеров exFAT.
 
 use crate::boot::BootSector;
 use crate::device::BlockDevice;
@@ -14,15 +7,14 @@ use crate::error::{IoError, IoResult};
 pub struct AllocationBitmap {
     /// Сырые биты (по 8 кластеров на байт).
     data: Vec<u8>,
-    /// Первый кластер карты (из записи 0x81 корневого каталога).
+    /// Первый кластер карты.
     pub first_cluster: u32,
-    /// Число кластеров тома: допустимый диапазон `2..=cluster_count + 1` (P1-8).
+    /// Число кластеров тома.
     cluster_count: u32,
 }
 
 impl AllocationBitmap {
-    /// Загрузить битовую карту, начиная с кластера `first_cluster`,
-    /// длиной `data_length` байт (из записи 0x81).
+    /// Загружает битовую карту с кластера `first_cluster`.
     pub fn load(
         device: &mut dyn BlockDevice,
         boot: &BootSector,
@@ -34,7 +26,7 @@ impl AllocationBitmap {
                 "Allocation Bitmap starts at an invalid cluster".to_string(),
             ));
         }
-        // Карта занимает ceil(ClusterCount / 8) байт; большие значения — мусор.
+        // Карта занимает ceil(ClusterCount / 8) байт.
         let expected = (boot.cluster_count as u64).div_ceil(8);
         if data_length == 0 || data_length > expected.max(8) {
             return Err(IoError::InvalidParameter(format!(
@@ -55,16 +47,12 @@ impl AllocationBitmap {
         })
     }
 
-    /// Допустимый диапазон кластеров тома: `2..=cluster_count + 1` (P1-8).
+    /// Проверяет кластер в диапазоне `2..=cluster_count + 1`.
     fn in_range(&self, cluster: u32) -> bool {
         (2..=self.cluster_count.saturating_add(1)).contains(&cluster)
     }
 
-    /// Состояние кластера: `true` — занят (бит установлен).
-    ///
-    /// Кластеры 0 и 1 зарезервированы и картой не покрываются — считаются
-    /// занятыми. Кластер вне диапазона `2..=cluster_count + 1` не
-    /// существует — считается не занятым (см. [`Self::is_free`]).
+    /// Проверяет, занят ли кластер.
     pub fn is_allocated(&self, cluster: u32) -> bool {
         if cluster < 2 {
             return true; // зарезервированные кластеры 0/1
@@ -72,7 +60,7 @@ impl AllocationBitmap {
         if !self.in_range(cluster) {
             return false; // вне кластерной кучи — не существует
         }
-        // Бит N карты = кластер N + 2 (см. модульную документацию).
+        // Бит N карты = кластер N + 2.
         let idx = (cluster - 2) as usize;
         match self.data.get(idx / 8) {
             Some(byte) => byte & (1u8 << (idx % 8)) != 0,
@@ -80,11 +68,7 @@ impl AllocationBitmap {
         }
     }
 
-    /// Кластер свободен (подходит для оценки «файл не перезаписан»).
-    ///
-    /// Кластер вне диапазона `2..=cluster_count + 1` не свободен и не
-    /// занят: утверждение «данные не тронуты» неприменимо к
-    /// несуществующему кластеру (P1-8).
+    /// Проверяет, свободен ли кластер.
     pub fn is_free(&self, cluster: u32) -> bool {
         if !self.in_range(cluster) {
             return false;
@@ -92,10 +76,7 @@ impl AllocationBitmap {
         !self.is_allocated(cluster)
     }
 
-    /// Оценка цепочки кластеров файла.
-    ///
-    /// * `true` — все кластеры свободны (файл не тронут другими данными);
-    /// * `false` — хотя бы один кластер занят (перезаписан).
+    /// Проверяет, что все кластеры цепочки свободны.
     pub fn all_free(&self, clusters: &[u32]) -> bool {
         clusters.iter().all(|&c| self.is_free(c))
     }
@@ -116,8 +97,7 @@ mod tests {
 
     #[test]
     fn reads_bits() {
-        // Бит N карты = кластер N + 2. Помечаем кластеры 2 и 10 занятыми:
-        // это биты 0 и 8, т.е. бит 0 первого и бит 0 второго байта.
+        // Кластеры 2 и 10 — это биты 0 и 8.
         let mut data = vec![0u8; 2];
         data[0] = 1 << 0;
         data[1] = 1 << 0;
@@ -132,9 +112,7 @@ mod tests {
         // Зарезервированные кластеры 0/1 картой не покрываются.
         assert!(bitmap.is_allocated(0));
         assert!(bitmap.is_allocated(1));
-        // Вне допустимого диапазона 2..=cluster_count + 1 — не свободен:
-        // «свободен» означает «данные не тронуты», а несуществующего
-        // кластера это утверждение не поддерживает (P1-8).
+        // Вне диапазона кластер не считается свободным.
         assert!(!bitmap.is_free(1000));
         assert!(!bitmap.is_free(18), "cluster_count = 16 → последний кластер 17");
         assert!(bitmap.all_free(&[3, 4, 5]));
@@ -143,7 +121,7 @@ mod tests {
 
     #[test]
     fn bit_index_matches_spec_offset() {
-        // Спека: бит N соответствует кластеру N + 2.
+        // Бит N соответствует кластеру N + 2.
         let bitmap = AllocationBitmap {
             data: vec![0b0000_0100, 0b0000_0000], // бит 2 → кластер 4
             first_cluster: 2,

@@ -1,9 +1,4 @@
-//! Виртуальное дерево файлов (VFS), восстановленное из каталогов exFAT.
-//!
-//! Строит иерархию активных и удалённых записей, оценивает восстанавливаемость
-//! каждого файла по Allocation Bitmap и добавляет виртуальную папку
-//! `$LostFiles` для «потерявшихся» цепочек кластеров (записи о которых
-//! утеряны полностью).
+//! Виртуальное дерево файлов (VFS), построенное из каталогов exFAT.
 
 use std::collections::HashSet;
 
@@ -12,19 +7,18 @@ use crate::device::BlockDevice;
 use crate::error::RecoveryError;
 use crate::volume::Volume;
 
-/// Максимальная глубина вложенности каталогов (защита от циклов/мусора).
+/// Максимальная глубина вложенности каталогов.
 const MAX_DEPTH: usize = 32;
-/// Максимум узлов в дереве (защита от раздувания на повреждённых томах).
+/// Максимум узлов в дереве.
 const MAX_NODES: usize = 500_000;
-/// Максимум предупреждений в списке (защита от раздувания памяти на
-/// полностью нечитаемых томах).
+/// Максимум предупреждений в списке.
 const MAX_WARNINGS: usize = 1000;
 /// Имя виртуальной папки потерянных цепочек.
 pub const LOST_FILES_DIR: &str = "$LostFiles";
 /// Имя виртуальной папки файлов, найденных карвингом.
 pub const CARVED_FILES_DIR: &str = "$CarvedFiles";
 
-/// Оценка восстанавливаемости файла (ТЗ: Good / Warning / Bad).
+/// Оценка восстанавливаемости файла.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryStatus {
     /// Все кластеры свободны в Bitmap — данные не перезаписаны.
@@ -66,11 +60,9 @@ pub struct VirtualFileSystem {
     pub root: usize,
     /// Метка тома.
     pub volume_label: Option<String>,
-    /// Индекс виртуальной папки `$LostFiles` (если найдены потерянные цепочки).
+    /// Индекс виртуальной папки `$LostFiles`.
     pub lost_files: Option<usize>,
-    /// Предупреждения, накопленные при построении дерева (P1-13): ошибки
-    /// чтения каталогов и секторов FAT. Не обрывают сканирование — только
-    /// сообщают, что часть дерева не была прочитана.
+    /// Предупреждения, накопленные при построении дерева.
     pub warnings: Vec<String>,
 }
 
@@ -97,9 +89,6 @@ impl VirtualFileSystem {
     }
 
     /// Построить дерево, вызывая `progress` после каждого обработанного каталога.
-    ///
-    /// Позволяет UI-слою показывать прогресс сканирования без заморозки окна
-    /// (дерево строится в фоновом потоке, см. `exfat-ui`).
     pub fn build_with(
         volume: &mut Volume,
         device: &mut dyn BlockDevice,
@@ -133,7 +122,7 @@ impl VirtualFileSystem {
         });
         fs.root = 0;
 
-        // P1-13: Up-case Table не загрузилась — сравнение имён регистрозависимое.
+        // Up-case Table не загрузилась — сравнение имён регистрозависимое.
         if volume.upcase.is_empty() {
             fs.warn("Up-case Table не загружена: сравнение имён регистрозависимое".to_string());
         }
@@ -158,8 +147,7 @@ impl VirtualFileSystem {
             progress,
         )?;
 
-        // Кластеры всех узлов дерева (файлов и каталогов) заняты — чтобы
-        // поиск потерянных цепочек не принимал обычные файлы за «потерянные».
+        // Отмечаем кластеры всех узлов дерева как занятые.
         let nodes_count = fs.nodes.len();
         for i in 0..nodes_count {
             let chain = match fs.nodes.get(i) {
@@ -200,8 +188,7 @@ impl VirtualFileSystem {
         Ok(fs)
     }
 
-    /// Добавить предупреждение в список (P1-13). Не обрывает сканирование;
-    /// список ограничен [`MAX_WARNINGS`], чтобы не раздувать память.
+    /// Добавить предупреждение в список.
     fn warn(&mut self, message: String) {
         if self.warnings.len() < MAX_WARNINGS {
             self.warnings.push(message);
@@ -226,11 +213,7 @@ impl VirtualFileSystem {
         p
     }
 
-    /// Просканировать свободное пространство и добавить найденные файлы
-    /// в виртуальную папку [`CARVED_FILES_DIR`].
-    ///
-    /// Возвращает число добавленных файлов. `progress(scanned, total_free)`
-    /// вызывается по ходу сканирования.
+    /// Просканировать свободное пространство и добавить найденные файлы в [`CARVED_FILES_DIR`].
     pub fn carve_into(
         &mut self,
         device: &mut dyn BlockDevice,
@@ -282,10 +265,7 @@ impl VirtualFileSystem {
                 break;
             }
 
-            // Оценка: карвинг читает только свободные кластеры, но длина
-            // может выйти за границы кластерного пространства тома.
-            // P1-8: валидный диапазон `2..=cluster_count + 1` — файл,
-            // упирающийся в край кучи, существует и оценивается.
+            // Оцениваем восстанавливаемость с проверкой границ кластерной кучи.
             let span = file.data_length.div_ceil(cluster_size);
             let in_range = file.first_cluster >= 2
                 && (u64::from(file.first_cluster) + span) <= u64::from(cluster_count) + 2;
@@ -305,13 +285,11 @@ impl VirtualFileSystem {
             self.nodes.push(FileNode {
                 name: file.name,
                 attributes: dir_entry::attrs::ARCHIVE | dir_entry::attrs::HIDDEN,
-                // Данные лежат в свободном пространстве — для дерева это
-                // «восстановленное», а не активное имя.
+                // Данные в свободном пространстве — имя восстановленное, а не активное.
                 deleted: true,
                 first_cluster: file.first_cluster,
                 data_length: file.data_length,
-                // Карвинг не знает ValidDataLength — весь объём считается
-                // достоверным (P1-12).
+                // Весь объём считается достоверным.
                 valid_data_length: file.data_length,
                 // Карвинг всегда ограничен одним свободным прогоном.
                 no_fat_chain: true,
@@ -331,14 +309,6 @@ impl VirtualFileSystem {
     }
 
     /// Рекурсивный обход каталога, заполняющий узлы с родителем `parent`.
-    ///
-    /// `cluster` / `data_length` / `no_fat_chain` — параметры самого
-    /// обходимого каталога; `is_root` — корень, который всегда читается
-    /// по FAT (его узел хранит `no_fat_chain: true` и `data_length: 0`:
-    /// в загрузочной записи длины корня нет).
-    ///
-    /// Параметры разнесены по рекурсивным вызовам; объединять их в структуру
-    /// ради линтера — значит усложнять читаемость без выигрыша.
     #[allow(clippy::too_many_arguments)]
     fn walk(
         &mut self,
@@ -361,22 +331,17 @@ impl VirtualFileSystem {
         if cluster < 2 {
             return Ok(());
         }
-        // Защита от циклов: каталог, чей первый кластер уже посещён,
-        // повторно не читается (иначе A → B → A строит дерево бесконечно).
+        // Защита от циклов: посещённый каталог повторно не читается.
         if visited.contains(&cluster) {
             return Ok(());
         }
 
         // Цепочка кластеров каталога.
         let chain = if is_root {
-            // Корень всегда по FAT (см. doc у метода).
+            // Корень всегда читается по FAT.
             self.fat_chain(volume, device, cluster)
         } else if no_fat_chain {
-            // NoFatChain-каталог: кластеры лежат подряд от `first_cluster`,
-            // их FAT-записи нулевые — чтение по FAT теряет всё начиная со
-            // второго кластера. Число кластеров — по DataLength каталога,
-            // но не дальше границы кластерной кучи `2..=cluster_count + 1`
-            // (P1-8: чтение за кучу недопустимо).
+            // NoFatChain-каталог: кластеры лежат подряд, число — по DataLength.
             let start = cluster as u64;
             let last_valid = u64::from(volume.boot.cluster_count.saturating_add(1));
             let available = if start <= last_valid {
@@ -406,8 +371,7 @@ impl VirtualFileSystem {
             .iter()
             .filter_map(|&c| volume.cluster_offset(c))
             .collect();
-        // P1-13: ошибка чтения каталога не обрывает построение дерева —
-        // содержимое этого каталога пропускается, ошибка пишется в warnings.
+        // Ошибка чтения каталога не обрывает построение дерева: каталог пропускается, ошибка пишется в warnings.
         let raw = match dir_entry::read_directory_at(device, &offsets, cluster_size) {
             Ok(raw) => raw,
             Err(e) => {
@@ -415,8 +379,7 @@ impl VirtualFileSystem {
                 return Ok(());
             }
         };
-        // P1-16: проверка набора записей (EntrySetChecksum, SecondaryCount) —
-        // несовпадение пишется в warnings, файл не отбрасывается.
+        // Несовпадение проверки набора записей пишется в warnings.
         for message in dir_entry::verify_entry_sets(&raw) {
             self.warn(format!("каталог (кластер {cluster}): {message}"));
         }
@@ -428,9 +391,7 @@ impl VirtualFileSystem {
             if self.nodes.len() >= MAX_NODES {
                 break;
             }
-            // Защита от мусорного поля DataLength: файл физически не может
-            // быть больше самого тома, поэтому длину ограничиваем его
-            // размером (иначе в таблице появляются размеры вроде «146.9 TiB»).
+            // Ограничиваем длину файла размером тома.
             if volume.total_size > 0 && node.data_length > volume.total_size {
                 node.data_length = volume.total_size;
             }
@@ -468,10 +429,7 @@ impl VirtualFileSystem {
         Ok(())
     }
 
-    /// Цепочка кластеров каталога по FAT: не больше числа кластеров тома —
-    /// цикл в повреждённой FAT не даёт больше звеньев (P1-10); при ошибке
-    /// чтения — один кластер и предупреждение в [`VirtualFileSystem::warnings`]
-    /// (P1-13: ошибка сектора FAT не обрывает построение дерева).
+    /// Цепочка кластеров каталога по FAT; при ошибке чтения — предупреждение и один кластер.
     fn fat_chain(
         &mut self,
         volume: &mut Volume,
@@ -514,8 +472,7 @@ impl VirtualFileSystem {
             };
         }
 
-        // Активные файлы считаются целыми: их кластеры заняты по определению,
-        // оценка нужна только для удалённых записей.
+        // Активные файлы считаются целыми.
         if !node.deleted {
             return RecoveryStatus::Intact;
         }
@@ -537,8 +494,7 @@ impl VirtualFileSystem {
             n if n == chain.len() => RecoveryStatus::Intact,
             _ => RecoveryStatus::PartiallyOverwritten,
         };
-        // P1-9: цепочка короче data_length (FAT обрезана) — данных файла
-        // может не хватать, статус не выше PartiallyOverwritten.
+        // Если цепочка короче data_length, статус не выше PartiallyOverwritten.
         let needed = node.data_length.div_ceil(cluster_size.max(1));
         if status == RecoveryStatus::Intact && (chain.len() as u64) < needed {
             RecoveryStatus::PartiallyOverwritten
@@ -547,8 +503,7 @@ impl VirtualFileSystem {
         }
     }
 
-    /// Найти кластеры, на которые не ссылается ни один узел дерева, но
-    /// которые содержат данные (EOC в FAT) → виртуальная папка `$LostFiles`.
+    /// Найти осиротевшие цепочки кластеров и добавить их в `$LostFiles`.
     fn collect_lost_files(
         &mut self,
         volume: &mut Volume,
@@ -561,11 +516,9 @@ impl VirtualFileSystem {
             return Ok(());
         }
 
-        // Системные кластеры тоже заняты — целиком, а не только первым
-        // кластером (P1-15): продолжения цепочек bitmap, up-case и корня
-        // иначе выглядят как осиротевшие и попадают в $LostFiles.
+        // Системные цепочки (bitmap, up-case, корень) отмечены занятыми целиком.
         let mut occupied = used.clone();
-        // P1-13: предупреждение о нечитаемой FAT пишется один раз.
+        // Предупреждение о нечитаемой FAT пишется один раз.
         let mut fat_warned = false;
         for start in [
             volume.boot.first_cluster_of_root_directory,
@@ -601,8 +554,7 @@ impl VirtualFileSystem {
                 Ok(Some(v)) => v,
                 Ok(None) => continue,
                 Err(e) => {
-                    // Ошибка чтения сектора FAT не обрывает построение дерева:
-                    // поиск потерянных цепочек пропускается целиком.
+                    // Ошибка чтения сектора FAT пропускает поиск потерянных цепочек.
                     if !fat_warned {
                         self.warn(format!("FAT: ошибка чтения при поиске потерянных цепочек: {e}"));
                         fat_warned = true;
@@ -610,13 +562,11 @@ impl VirtualFileSystem {
                     break;
                 }
             };
-            // Кандидат: кластер — начало цепочки (на него никто не ссылается)
-            // и цепочка не упомянута в дереве. Проверяем «осиротевший» EOC:
-            // значение FAT не является следующим звеном для предыдущих.
+            // Кандидат: кластер — начало осиротевшей цепочки.
             if value == 0 {
                 continue; // свободен
             }
-            // Цепочка от кластера: не больше числа кластеров тома (P1-10).
+            // Цепочка от кластера не длиннее числа кластеров тома.
             let chain = match volume.fat.chain(device, cluster, volume.boot.cluster_count as usize)
             {
                 Ok(chain) => chain,
@@ -704,8 +654,7 @@ impl VirtualFileSystem {
                 deleted: true,
                 first_cluster: start,
                 data_length: len as u64 * cluster_size,
-                // Потерянная цепочка: ValidDataLength неизвестен — весь
-                // объём считается достоверным (P1-12).
+                // Весь объём считается достоверным.
                 valid_data_length: len as u64 * cluster_size,
                 no_fat_chain: false,
                 is_directory: false,
@@ -733,8 +682,7 @@ impl VirtualFileSystem {
             .filter_map(move |i| self.nodes.get(i))
     }
 
-    /// Индекс родительского каталога; `None` для корня и для несуществующего
-    /// узла. Используется кнопкой «Наверх» в файловом менеджере.
+    /// Индекс родительского каталога; `None` для корня и несуществующего узла.
     pub fn parent_of(&self, index: usize) -> Option<usize> {
         if index == self.root {
             return None;

@@ -1,6 +1,4 @@
-//! Маленькие помощники для чтения little-endian полей из сырых байтов.
-//!
-//! Все функции безопасны и не паникуют: выход за границы буфера — это `None`.
+//! Помощники для чтения little-endian полей из сырых байтов.
 
 /// Чтение `u16` (LE) с проверкой границ.
 pub fn le_u16(data: &[u8], offset: usize) -> Option<u16> {
@@ -20,7 +18,7 @@ pub fn le_u64(data: &[u8], offset: usize) -> Option<u64> {
     Some(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
 }
 
-/// Проверка, что все байты диапазона равны нулю (для зарезервированных полей).
+/// Проверяет, что все байты диапазона равны нулю.
 pub fn is_zero(data: &[u8], offset: usize, len: usize) -> bool {
     match data.get(offset..offset + len) {
         Some(slice) => slice.iter().all(|&b| b == 0),

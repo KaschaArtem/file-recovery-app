@@ -1,10 +1,4 @@
 //! Разбор 32-байтных записей каталогов exFAT в структуры [`FileNode`].
-//!
-//! Записи каталога представляют собой связки:
-//! `File Entry (0x85/0x05)` → `Stream Extension (0xC0/0x40)` →
-//! `File Name Entry (0xC1/0x41, может быть несколько)`.
-//!
-//! Старший бит (`0x80`) типа записи сброшен — запись удалена.
 
 use crate::device::BlockDevice;
 use crate::error::IoResult;
@@ -15,22 +9,6 @@ use crate::util::le_u16;
 pub const ENTRY_SIZE: usize = 32;
 
 /// Санитизировать имя файла перед созданием файла на целевом носителе.
-///
-/// Windows запрещает в именах файлов символы `\ / : * ? " < > |` и
-/// управляющие символы — такие байты могут прийти из повреждённой записи
-/// каталога и разрешить выход за пределы целевой папки (`..\..\x`),
-/// ссылку на другой диск (`C:\x`) или имя-устройство (`CON.txt`).
-///
-/// Правила:
-/// * запрещённые и управляющие символы заменяются на `_`;
-/// * убираются хвостовые точки и пробелы (Windows отрезает их при
-///   создании файла, иначе созданное имя не совпало бы с запрошенным);
-/// * пустое имя, `.`, `..` и имена из одних точек/пробелов → `_`;
-/// * зарезервированные имена (`CON`, `PRN`, `AUX`, `NUL`, `COM1`…`COM9`,
-///   `LPT1`…`LPT9`), включая вид с расширением (`CON.txt`), получают
-///   префикс `_`;
-/// * заглушка `<no name>` (пустое имя из записи каталога) превращается
-///   в `_no name_` и не попадает в имя файла как есть.
 pub fn sanitize_file_name(name: &str) -> String {
     /// Символы, запрещённые в именах файлов Windows.
     const ILLEGAL: [char; 9] = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
@@ -40,8 +18,7 @@ pub fn sanitize_file_name(name: &str) -> String {
         .map(|c| if c.is_control() || ILLEGAL.contains(&c) { '_' } else { c })
         .collect();
 
-    // Хвостовые точки и пробелы Windows молча отрезает — убираем сами,
-    // чтобы созданное имя совпадало с запрошенным.
+    // Убираем хвостовые точки и пробелы — Windows отрезает их при создании файла.
     while out.ends_with(['.', ' ']) {
         out.pop();
     }
@@ -49,8 +26,7 @@ pub fn sanitize_file_name(name: &str) -> String {
         return "_".to_string();
     }
 
-    // Зарезервированные имена: проверяется часть до первой точки
-    // (`CON.txt`, `con.tar.gz` — тоже зарезервированы).
+    // Зарезервированные имена: проверяется часть до первой точки.
     let base = out.split('.').next().unwrap_or("");
     if is_reserved_name(base) {
         out.insert(0, '_');
@@ -80,11 +56,7 @@ pub mod attrs {
     pub const ARCHIVE: u16 = 0x0020;
 }
 
-/// Типы записей каталога.
-///
-/// Важно: в `parse_entries` тип маскируется через `etype & 0x7F`, поэтому
-/// здесь указаны значения после маски (старший бит = флаг «запись удалена»):
-/// `0x85 → 0x05`, `0xC0 → 0x40`, `0xC1 → 0x41`.
+/// Типы записей каталога после маски `etype & 0x7F`.
 mod entry_type {
     pub const FILE: u8 = 0x05;
     pub const STREAM: u8 = 0x40;
@@ -102,9 +74,7 @@ pub struct FileNode {
     pub deleted: bool,
     pub first_cluster: u32,
     pub data_length: u64,
-    /// Достоверная длина данных (Stream Extension, смещение 8) — байты за
-    /// ней на диске неопределены и при восстановлении пишутся нулями
-    /// (P1-12). Всегда ≤ [`Self::data_length`].
+    /// Достоверная длина данных (Stream Extension, смещение 8), всегда ≤ [`Self::data_length`].
     pub valid_data_length: u64,
     /// Данные записаны последовательно (NoFatChain) — цепочка вычисляется.
     pub no_fat_chain: bool,
@@ -120,12 +90,6 @@ pub struct FileNode {
 
 impl FileNode {
     /// Цепочка кластеров файла: по FAT либо последовательно от `first_cluster`.
-    ///
-    /// `cluster_count` — число кластеров тома: допустимый диапазон
-    /// `2..=cluster_count + 1`; кластеры вне его не включаются в цепочку
-    /// и не читаются с диска (P1-8).
-    ///
-    /// Возвращает `(кластеры, полная_длина_цепочки_считалась)`.
     pub fn cluster_chain(
         &self,
         device: &mut dyn BlockDevice,
@@ -137,14 +101,13 @@ impl FileNode {
         if self.first_cluster < 2 || self.data_length == 0 {
             return Ok(Vec::new());
         }
-        // P1-8: последний кластер кластерной кучи (2..=cluster_count + 1).
+        // Последний кластер кластерной кучи (2..=cluster_count + 1).
         let last_valid = cluster_count.saturating_add(1);
         if self.first_cluster > last_valid {
             return Ok(Vec::new()); // первый кластер за границей кучи
         }
         let needed = self.data_length.div_ceil(cluster_size.max(1)) as usize;
-        // P1-8: сколько кластеров ни требовало DataLength, цепочка не
-        // выходит за границы кучи — без переполнения u32.
+        // Цепочка не выходит за границы кучи независимо от DataLength.
         let by_heap = (u64::from(last_valid - self.first_cluster) + 1) as usize;
         let limit = needed.min(max_clusters).min(by_heap);
 
@@ -154,8 +117,7 @@ impl FileNode {
                 .map(|i| self.first_cluster + i)
                 .collect());
         }
-        // Чтение по цепочке FAT (фрагментированные/активные файлы).
-        // Первое звено за границей кучи цепочку обрывает (P1-8).
+        // Чтение по цепочке FAT: первое звено за границей кучи обрывает цепочку.
         let chain = fat.chain(device, self.first_cluster, limit.max(1))?;
         Ok(chain
             .into_iter()
@@ -168,8 +130,6 @@ impl FileNode {
 #[derive(Debug, Clone)]
 struct PendingFile {
     /// Имя: UTF-16 единицы, собранные из всех File Name Entries.
-    /// Декодируются целиком в [`PendingFile::into_node`] — иначе
-    /// суррогатные пары символов вне BMP теряются (P1-14).
     name_units: Vec<u16>,
     /// NameLength из Stream Extension @3: число UTF-16 единиц имени.
     name_length: usize,
@@ -209,9 +169,6 @@ impl State {
 }
 
 /// Разобрать сырые записи каталога в список [`FileNode`] (без иерархии).
-///
-/// Каждый узел получает `parent = None` — родительские связи выставляет
-/// вызывающий код (см. [`crate::vfs::VirtualFileSystem`]).
 pub fn parse_entries(raw: &[u8]) -> Vec<FileNode> {
     let mut out = Vec::new();
     let mut state = State::Idle;
@@ -249,9 +206,7 @@ pub fn parse_entries(raw: &[u8]) -> Vec<FileNode> {
                 });
             }
             entry_type::STREAM => {
-                // P1-14: старший бит Stream Extension должен совпадать с
-                // File Entry — иначе набор смешан (записи удалённого и
-                // активного файлов) и данных из него не берём.
+                // Старший бит Stream Extension должен совпадать с битом File Entry.
                 if matches!(&state, State::GotFile(f) if f.deleted != deleted) {
                     state = State::Idle;
                     continue;
@@ -260,38 +215,25 @@ pub fn parse_entries(raw: &[u8]) -> Vec<FileNode> {
                     let mut file = state.take();
                     let flags = entry[1];
                     file.no_fat_chain = flags & 0x02 != 0;
-                    // Раскладка Stream Extension (0xC0) по спецификации exFAT:
-                    // NameLength @3, ValidDataLength @8, FirstCluster (u32) @20,
-                    // DataLength (u64) @24. Раньше кластер читался с 16
-                    // (там Reserved3, обычно ноль), а длина — с 20 (там
-                    // FirstCluster + младшая половина DataLength): у реальных
-                    // записей, написанных Windows, получался мусорный размер
-                    // вроде «146.9 TiB» и нулевой первый кластер — файл было
-                    // невозможно восстановить.
+                    // Раскладка Stream Extension (0xC0): NameLength @3, ValidDataLength @8, FirstCluster @20, DataLength @24.
                     file.first_cluster = le_u32_at(entry, 20);
                     file.data_length = le_u64_at(entry, 24);
-                    // NameLength @3: сколько UTF-16 единиц имени ожидается
-                    // (P1-14) — записи имени обрезаются по этой границе.
+                    // NameLength @3: число UTF-16 единиц имени.
                     file.name_length = entry[3] as usize;
-                    // ValidDataLength @8 (P1-12): граница достоверных данных.
-                    // За пределами DataLength поле не имеет смысла —
-                    // обрезаем, чтобы не читать мусор из соседних полей.
+                    // ValidDataLength @8: граница достоверных данных, не больше DataLength.
                     file.valid_data_length = le_u64_at(entry, 8).min(file.data_length);
-                    // Флаги атрибутов живут в File Entry; если файл удалён,
-                    // флаг удаления наследуется от File Entry.
+                    // Флаги атрибутов и удаления наследуются от File Entry.
                     state = State::GotStream(file);
                 }
                 // Stream без File Entry — мусор, пропускаем.
             }
             entry_type::NAME => {
                 if let State::GotStream(file) = &mut state {
-                    // P1-14: запись имени с чужим старшим битом к набору не
-                    // относится — не смешиваем удалённые и активные записи.
+                    // Запись имени с чужим старшим битом к набору не относится.
                     if file.deleted != deleted {
                         continue;
                     }
-                    // Имя: UTF-16LE, до 15 единиц в записи, начиная с байта 2;
-                    // суммарно — не больше NameLength единиц (Stream @3).
+                    // Имя: UTF-16LE, до 15 единиц в записи, суммарно не больше NameLength.
                     let room = file.name_length.saturating_sub(file.name_units.len());
                     for pair in entry[2..ENTRY_SIZE].as_chunks::<2>().0.iter().take(room) {
                         let unit = u16::from_le_bytes([pair[0], pair[1]]);
@@ -317,18 +259,6 @@ pub fn parse_entries(raw: &[u8]) -> Vec<FileNode> {
 }
 
 /// Проверить наборы записей каталога: EntrySetChecksum и SecondaryCount.
-///
-/// Несовпадение не отбрасывает файл — возвращается предупреждение,
-/// которое вызывающий код пишет в `warnings` (P1-16): повреждённая
-/// контрольная сумма отменяет только доверие к набору, а не само
-/// восстановление данных.
-///
-/// Контрольная сумма считается по байтам набора, пропуская поле Checksum
-/// (байты 2..4 File Entry). Перед расчётом старший бит типа каждой
-/// записи выставляется: в активном наборе он и так установлен, а Windows
-/// при удалении файла сбрасывает бит, не пересчитывая сумму — проверено
-/// на дампе тома с файлами, удалёнными Windows (4 из 4 наборов сходятся
-/// только с возвращённым битом 0x80).
 pub fn verify_entry_sets(raw: &[u8]) -> Vec<String> {
     let chunks = raw.as_chunks::<ENTRY_SIZE>().0;
     let mut out = Vec::new();
@@ -341,8 +271,7 @@ pub fn verify_entry_sets(raw: &[u8]) -> Vec<String> {
         let end = i + 1 + sec;
         let offset = i * ENTRY_SIZE;
 
-        // SecondaryCount рисует набор из File + Stream + имён: если записей
-        // не хватает (набор обрезан) — это уже несовпадение.
+        // SecondaryCount рисует набор из File + Stream + имён; нехватка записей — несовпадение.
         if sec < 1 || end > chunks.len() {
             out.push(format!(
                 "набор записей (смещение {offset}): SecondaryCount={sec}, \
@@ -351,8 +280,7 @@ pub fn verify_entry_sets(raw: &[u8]) -> Vec<String> {
             ));
             continue;
         }
-        // Типы вторичных записей: первая — Stream Extension, остальные —
-        // File Name. Иначе набор поглощает чужие записи.
+        // Типы вторичных записей: первая — Stream Extension, остальные — File Name.
         let types_ok = chunks[i + 1][0] & 0x7F == entry_type::STREAM
             && chunks[i + 2..end]
                 .iter()
@@ -378,11 +306,7 @@ pub fn verify_entry_sets(raw: &[u8]) -> Vec<String> {
     out
 }
 
-/// Контрольная сумма набора записей для проверки (спецификация exFAT).
-///
-/// Поле Checksum (байты 2..4 File Entry) в расчёт не входит. Старший бит
-/// типа каждой записи (байты 0, 32, 64, …) перед расчётом выставляется —
-/// см. doc у [`verify_entry_sets`].
+/// Контрольная сумма набора записей для проверки: поле Checksum пропускается, старший бит типа выставляется.
 fn verify_checksum(set: &[u8]) -> u16 {
     let mut sum: u16 = 0;
     for (i, byte) in set.iter().enumerate() {
@@ -403,8 +327,7 @@ fn verify_checksum(set: &[u8]) -> u16 {
 impl PendingFile {
     fn into_node(self) -> FileNode {
         let is_directory = self.attributes & attrs::DIRECTORY != 0;
-        // P1-14: все UTF-16 единицы декодируются целиком — суррогатные
-        // пары символов вне BMP сохраняются.
+        // Все UTF-16 единицы декодируются целиком — суррогатные пары сохраняются.
         let mut name = String::from_utf16_lossy(&self.name_units);
         if name.is_empty() {
             name = "<no name>".to_string();
@@ -478,15 +401,14 @@ mod tests {
 
         let mut file = [0u8; 32];
         file[0] = if deleted { 0x05 } else { 0x85 };
-        // SecondaryCount считает только вторичные записи (Stream + Name),
-        // первичная File в счёт не входит — по спецификации exFAT.
+        // SecondaryCount считает только вторичные записи (Stream + Name).
         file[1] = (1 + name_entries) as u8;
         file[4..6].copy_from_slice(&u16le(attrs::ARCHIVE));
 
         let mut stream = [0u8; 32];
         stream[0] = if deleted { 0x40 } else { 0xC0 };
         stream[1] = 0x01 | if no_fat { 0x02 } else { 0 };
-        // NameLength — число UTF-16 единиц, а не байт (P1-14).
+        // NameLength — число UTF-16 единиц, а не байт.
         stream[3] = name_utf16.len() as u8;
         // Смещения по спецификации: FirstCluster @20 (u32), DataLength @24 (u64).
         stream[20..24].copy_from_slice(&cluster.to_le_bytes());
@@ -531,11 +453,7 @@ mod tests {
 
     #[test]
     fn keeps_surrogate_pairs_in_names() {
-        // P1-14: символ вне BMP кодируется суррогатной парой (2 UTF-16
-        // единицы) и может пересекать границу File Name Entries — единицы
-        // собираются целиком и декодируются через from_utf16_lossy,
-        // а не поштучно через char::from_u32 (который отбрасывает
-        // суррогаты).
+        // Символ вне BMP кодируется суррогатной парой и может пересекать границу записей имени.
         let name = format!("{}{}", "x".repeat(14), "\u{1D11E}"); // 16 единиц = 2 записи
         let raw = file_set(&name, false, 5, 10, true);
         let nodes = parse_entries(&raw);
@@ -545,13 +463,11 @@ mod tests {
 
     #[test]
     fn truncates_name_by_name_length() {
-        // P1-14: NameLength (Stream Extension @3) задаёт число UTF-16
-        // единиц имени — мусор за этой границей в имя не попадает.
+        // NameLength (Stream Extension @3) задаёт число UTF-16 единиц имени.
         let mut raw = file_set("hello.txt", false, 5, 10, true);
         raw[32 + 3] = 3; // NameLength = 3
         for unit in raw[64 + 2..64 + 32].as_chunks_mut::<2>().0 {
-            // Нулевой терминатор заменяем мусором, чтобы проверялась
-            // именно граница NameLength, а не остановка по нулю.
+            // Нулевой терминатор заменяем мусором, чтобы проверялась граница NameLength.
             if u16::from_le_bytes([unit[0], unit[1]]) == 0 {
                 unit.copy_from_slice(&u16le(b'z' as u16));
             }
@@ -563,8 +479,7 @@ mod tests {
 
     #[test]
     fn does_not_mix_deleted_and_active_entries_in_one_set() {
-        // P1-14: File Entry активна, а Stream/Name удалены — набор
-        // смешанный (записи двух наборов), данные и имя не берём.
+        // File Entry активна, а Stream/Name удалены — набор смешанный.
         let mut raw = file_set("zombie.txt", false, 5, 10, true);
         raw[32] &= 0x7F; // Stream: старший бит сброшен
         raw[64] &= 0x7F; // Name: старший бит сброшен
@@ -587,8 +502,7 @@ mod tests {
 
     #[test]
     fn ignores_name_entry_with_mismatched_in_use_bit() {
-        // File и Stream активны, Name удалена: данные восстановимы,
-        // но чужое имя не подмешиваем — узел остаётся без имени.
+        // File и Stream активны, Name удалена — узел остаётся без имени.
         let mut raw = file_set("ghost.txt", false, 5, 10, true);
         raw[64] &= 0x7F; // Name: старший бит сброшен
         let nodes = parse_entries(&raw);
@@ -598,11 +512,7 @@ mod tests {
 
     #[test]
     fn stream_fields_follow_spec_offsets() {
-        // Раскладка Stream Extension (0xC0) по спецификации exFAT:
-        // FirstCluster (u32) @20, DataLength (u64) @24. Регрессия: при
-        // старых смещениях 16/20 запись, сделанная Windows, давала
-        // мусорный размер («146.9 TiB») и нулевой первый кластер,
-        // из-за чего целый файл нельзя было восстановить.
+        // Раскладка Stream Extension (0xC0): FirstCluster (u32) @20, DataLength (u64) @24.
         let raw = file_set("photo.jpg", false, 42, 37_600, false);
         let stream = &raw[32..64];
         assert_eq!(u32::from_le_bytes(stream[20..24].try_into().unwrap()), 42);
@@ -621,8 +531,7 @@ mod tests {
         let mut raw = file_set("x", false, 5, 10, true);
         raw.truncate(64); // оставляем File + Stream
         let units: Vec<u16> = name.encode_utf16().collect();
-        // NameLength должен соответствовать имени (Stream Extension @3) —
-        // иначе записи имени обрезаются по границе (P1-14).
+        // NameLength должен соответствовать имени (Stream Extension @3).
         raw[32 + 3] = units.len() as u8;
         for chunk in units.chunks(15) {
             let mut entry = [0u8; 32];
@@ -675,9 +584,7 @@ mod tests {
         let _ = verify_entry_sets(&[]);
     }
 
-    /// Активный набор с правильной контрольной суммой. Алгоритм берётся
-    /// из `testimg` — независимая от производственного проверяльщика
-    /// реализация, записывающая сумму в поле Checksum.
+    /// Активный набор с правильной контрольной суммой из `testimg`.
     fn with_checksum(mut set: Vec<u8>) -> Vec<u8> {
         let sum = crate::testimg::entry_set_checksum(&set);
         set[2..4].copy_from_slice(&sum.to_le_bytes());
@@ -685,8 +592,6 @@ mod tests {
     }
 
     /// Копия набора со старшим битом типа каждой записи, возвращённым.
-    /// Так выглядит набор «до удаления»: Windows сбрасывает бит 0x80,
-    /// не пересчитывая EntrySetChecksum.
     fn restore_in_use_bits(set: &[u8]) -> Vec<u8> {
         let mut out = set.to_vec();
         for entry in out.chunks_mut(32) {
@@ -697,8 +602,7 @@ mod tests {
         out
     }
 
-    /// P1-16: несовпадение EntrySetChecksum — предупреждение,
-    /// файл НЕ отбрасывается.
+    /// Несовпадение EntrySetChecksum — предупреждение, файл не отбрасывается.
     #[test]
     fn warns_on_checksum_mismatch_but_keeps_file() {
         let raw = with_checksum(file_set("keep.txt", false, 5, 10, true));
@@ -725,10 +629,7 @@ mod tests {
         assert_eq!(nodes[0].name, "keep.txt");
     }
 
-    /// P1-16: при удалении Windows сбрасывает бит 0x80 типа записи, не
-    /// пересчитывая EntrySetChecksum — при проверке бит нужно вернуть
-    /// (дамп тома с файлами, удалёнными Windows: 4 из 4 наборов сходятся
-    /// только с возвращённым битом).
+    /// При проверке удалённого набора старший бит типа записи возвращается.
     #[test]
     fn deleted_set_checksum_is_verified_with_bit_restored() {
         let mut raw = file_set("old.txt", true, 5, 10, true);
@@ -741,8 +642,7 @@ mod tests {
             "набор, удалённый как Windows, должен сходиться: {warns:?}"
         );
 
-        // Расчёт «как есть» (после сброса бита) даёт другую сумму: набор
-        // с ней обязан ругаться, иначе проверка ничего не проверяет.
+        // Расчёт «как есть» (после сброса бита) даёт другую сумму.
         let as_is = crate::testimg::entry_set_checksum(&raw);
         assert_ne!(
             as_is, windows_sum,
@@ -759,7 +659,7 @@ mod tests {
         assert!(warns[0].contains("EntrySetChecksum"), "{warns:?}");
     }
 
-    /// P1-16: SecondaryCount обязан совпадать с фактическим составом набора.
+    /// SecondaryCount обязан совпадать с фактическим составом набора.
     #[test]
     fn warns_when_secondary_count_does_not_match_set() {
         // Завышенный SecondaryCount: набор не помещается в каталог.
@@ -902,8 +802,7 @@ mod tests {
         }
     }
 
-    /// P1-8: NoFatChain-цепочка не выходит за границы кластерной кучи —
-    /// файл из 20 кластеров упирается в последний кластер тома.
+    /// NoFatChain-цепочка не выходит за границы кластерной кучи.
     #[test]
     fn cluster_chain_stays_inside_cluster_heap() {
         let mut fat = FatTable::new(&test_boot(100)).expect("FAT");
@@ -918,8 +817,7 @@ mod tests {
         assert_eq!(chain, (95..=101).collect::<Vec<u32>>());
     }
 
-    /// P1-8: NoFatChain-цепочка не переполняет u32 — кластер за границей
-    /// кучи просто не включается (раньше `first_cluster + i` переполнялся).
+    /// NoFatChain-цепочка не переполняет u32.
     #[test]
     fn cluster_chain_does_not_wrap_u32() {
         let mut fat = FatTable::new(&test_boot(100)).expect("FAT");
@@ -936,7 +834,7 @@ mod tests {
         );
     }
 
-    /// P1-8: FAT-цепочка обрывается первым кластером за границей кучи.
+    /// FAT-цепочка обрывается первым кластером за границей кучи.
     #[test]
     fn fat_chain_stops_at_heap_edge() {
         let mut fat = FatTable::new(&test_boot(100)).expect("FAT");

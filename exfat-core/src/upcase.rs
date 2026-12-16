@@ -1,7 +1,4 @@
-//! Up-case Table — таблица регистронезависимого сравнения символов exFAT.
-//!
-//! Нужна для корректной обработки имён файлов: сопоставление символа
-//! Unicode-кода в верхний регистр при сравнении имен.
+//! Таблица верхнего регистра для регистронезависимого сравнения имён exFAT.
 
 use crate::boot::BootSector;
 use crate::device::BlockDevice;
@@ -15,8 +12,7 @@ pub struct UpcaseTable {
 }
 
 impl UpcaseTable {
-    /// Загрузить таблицу из кластера `first_cluster`, длиной `data_length` байт
-    /// (запись 0x82 корневого каталога).
+    /// Загружает таблицу из кластера `first_cluster`.
     pub fn load(
         device: &mut dyn BlockDevice,
         boot: &BootSector,
@@ -28,7 +24,7 @@ impl UpcaseTable {
                 "Up-case Table starts at an invalid cluster".to_string(),
             ));
         }
-        // Таблица — массив u16, не длиннее 128 КиБ (спецификация).
+        // Таблица — массив u16 не длиннее 128 КиБ.
         if data_length == 0 || data_length > 128 * 1024 || !data_length.is_multiple_of(2) {
             return Err(IoError::InvalidParameter(format!(
                 "invalid Up-case Table size: {data_length} bytes",
@@ -57,12 +53,7 @@ impl UpcaseTable {
         }
     }
 
-    /// Пустая таблица (P1-13): загрузка не удалась либо записи 0x82 нет.
-    ///
-    /// `to_upper` на пустой таблице возвращает символ без изменений —
-    /// сравнение имён становится регистрозависимым, но не ломается.
-    /// `first_cluster` сохраняется, чтобы кластер таблицы считался
-    /// занятым и не попадал в `$LostFiles`.
+    /// Пустая таблица для случая, когда загрузка не удалась.
     pub fn empty(first_cluster: u32) -> UpcaseTable {
         UpcaseTable {
             entries: Vec::new(),
@@ -70,8 +61,7 @@ impl UpcaseTable {
         }
     }
 
-    /// Привести символ к верхнему регистру через таблицу.
-    /// Неизвестные символы возвращаются без изменений.
+    /// Приводит символ к верхнему регистру.
     pub fn to_upper(&self, ch: u16) -> u16 {
         match self.entries.get(ch as usize) {
             Some(&mapped) if mapped != 0 => mapped,
@@ -79,11 +69,7 @@ impl UpcaseTable {
         }
     }
 
-    /// Привести строку к верхнему регистру (для поиска/фильтрации).
-    ///
-    /// Единицы UTF-16 собираются и декодируются целиком
-    /// ([`String::from_utf16_lossy`]) — суррогатные пары символов вне BMP
-    /// не распадаются на два U+FFFD (P1-14).
+    /// Приводит строку к верхнему регистру.
     pub fn to_upper_str(&self, s: &str) -> String {
         let units: Vec<u16> = s.encode_utf16().map(|c| self.to_upper(c)).collect();
         String::from_utf16_lossy(&units)
@@ -130,9 +116,7 @@ mod tests {
 
     #[test]
     fn to_upper_str_keeps_surrogate_pairs() {
-        // P1-14: единицы UTF-16 собираются целиком и декодируются через
-        // from_utf16_lossy — суррогатная пара символа вне BMP не
-        // распадается на два U+FFFD.
+        // Суррогатная пара не распадается на два U+FFFD.
         let mut entries: Vec<u16> = (0..128u16).collect();
         for ch in b'a'..=b'z' {
             entries[ch as usize] = (ch - 0x20) as u16;

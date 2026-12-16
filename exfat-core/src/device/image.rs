@@ -1,7 +1,4 @@
-//! Реализация `BlockDevice` поверх обычного файла-образа диска (`.img` / `.dd`).
-//!
-//! Используется для безопасного тестирования и отладки без доступа к
-//! физическим носителям.
+//! Реализация `BlockDevice` поверх файла-образа диска для тестов и отладки.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -18,8 +15,7 @@ pub struct ImageFileDevice {
 }
 
 impl ImageFileDevice {
-    /// Открыть образ диска. Размер сектора считается равным 512 байтам
-    /// (типичное значение для сырых дампов); реальное значение берётся из VBR.
+    /// Открывает образ диска, размер сектора 512 байт.
     pub fn open(path: impl AsRef<Path>) -> IoResult<Self> {
         let path_str = path.as_ref().display().to_string();
         let file = File::open(&path_str).map_err(|e| IoError::OpenFailed {

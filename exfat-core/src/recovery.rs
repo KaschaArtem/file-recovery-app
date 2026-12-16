@@ -1,13 +1,4 @@
 //! Движок восстановления файлов: извлечение данных на целевой диск.
-//!
-//! Возможности (ТЗ п.4.3–4.4, roadmap этап 4):
-//! * два режима чтения — последовательный (`NoFatChain`/затёртая FAT) и по
-//!   цепочке FAT;
-//! * отказоустойчивое чтение: посекторный откат при ошибке чтения с заполнением
-//!   битых участков нулями (файл остаётся частично восстановимым);
-//! * защита от записи на сканируемый том (цель не должна совпадать с источником);
-//! * пакетное восстановление с детальным отчётом (`RecoveryReport`), которое
-//!   не прерывается при частичных ошибках.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -62,15 +53,13 @@ impl fmt::Display for RecoveryFailure {
 pub struct FileResult {
     /// Путь в дереве (например `/docs/report.txt`).
     pub source_path: String,
-    /// Путь файла относительно целевой папки (включая каталоги источника,
-    /// например `docs/report.txt`) — P3-1: структура папок сохраняется.
+    /// Путь файла относительно целевой папки вместе с каталогами источника.
     pub target_name: String,
     pub bytes_written: u64,
     pub bytes_expected: u64,
     /// Файл был частично повреждён, но данные записаны.
     pub damaged: bool,
-    /// FAT-цепочка оказалась короче `data_length` (FAT обрезана) — файл
-    /// читался как непрерывный от `first_cluster` (P1-9).
+    /// Файл читался как непрерывный от `first_cluster` из-за короткой FAT-цепочки.
     pub contiguous_fallback: bool,
     pub failure: Option<RecoveryFailure>,
 }
@@ -186,27 +175,13 @@ fn parse_scan_source(source_path: &str) -> ScanSource {
     ScanSource::Path(source_path.to_string())
 }
 
-/// Чистая логика сравнения цели со сканируемым **устройством**.
-///
-/// Не обращается ни к файловой системе, ни к IOCTL — тестируется без
-/// реальных дисков.
-///
-/// * `target_drive` — буква диска, на котором лежит цель
-///   (`None` — определить не удалось);
-/// * `source` — разобранный путь источника;
-/// * `target_disks` — номера физических дисков тома цели (пусто — запрос
-///   `volume_disk_numbers` не удался или том к дискам не привязан).
-///
-/// Во всех неопределённых случаях возвращается отказ (`true`): цель на
-/// сканируемом диске, неопределимый диск цели, недоступный IOCTL.
+/// Чистая логика сравнения цели со сканируемым устройством.
 fn target_conflicts(target_drive: Option<char>, source: &ScanSource, target_disks: &[u32]) -> bool {
     match source {
         ScanSource::PhysicalDrive(number) => match target_drive {
             // Диск цели определить не удалось — отказ.
             None => true,
-            // Том цели не привязан к физическим дискам (IOCTL запрещён или
-            // том не поддерживает экстенты) — исключить совпадение нельзя →
-            // отказ.
+            // Том цели не привязан к физическим дискам — исключить совпадение нельзя, отказ.
             Some(_) if target_disks.is_empty() => true,
             Some(_) => target_disks.contains(number),
         },
@@ -214,14 +189,12 @@ fn target_conflicts(target_drive: Option<char>, source: &ScanSource, target_disk
             None => true,
             Some(drive) => drive.eq_ignore_ascii_case(letter),
         },
-        // Файл-образ: сравнение по каталогу выполняется вызывающим кодом
-        // (требуется канонизация обоих путей).
+        // Файл-образ: сравнение по каталогу выполняется вызывающим кодом.
         ScanSource::Path(_) => false,
     }
 }
 
-/// Привести путь к абсолютному: относительные пути отсчитываются от
-/// текущего каталога.
+/// Приводит путь к абсолютному относительно текущего каталога.
 fn absolute_path(path: &Path) -> PathBuf {
     if path.is_absolute() {
         return path.to_path_buf();
@@ -232,11 +205,7 @@ fn absolute_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Канонизация цели, которая ещё не существует: канонизируется ближайший
-/// существующий родитель, к нему дописываются оставшиеся компоненты.
-///
-/// Без этого цель вида `D:\Out` (папка создастся позже) не получила бы
-/// букву диска, и защита от записи на источник срабатывала бы не всегда.
+/// Канонизирует ещё несуществующую цель через ближайший существующий родитель.
 fn canonicalize_target(target: &Path) -> PathBuf {
     let abs = absolute_path(target);
     let mut remaining: Vec<std::ffi::OsString> = Vec::new();
@@ -260,8 +229,7 @@ fn canonicalize_target(target: &Path) -> PathBuf {
     }
 }
 
-/// Цель лежит в том же каталоге, что и файл-образ источника
-/// (консервативная эвристика для тестов/отладки).
+/// Проверяет, лежит ли цель в том же каталоге, что и файл-образ источника.
 fn same_directory_as_image(target: &Path, source_path: &str) -> bool {
     if let Ok(source_canon) = Path::new(source_path).canonicalize() {
         if let (Some(src_parent), Some(tgt_parent)) = (
@@ -274,23 +242,13 @@ fn same_directory_as_image(target: &Path, source_path: &str) -> bool {
     false
 }
 
-/// Защита: путь назначения не должен находиться на сканируемом томе.
-///
-/// `source_path` — путь устройства/образа (`\\.\C:`, `\\.\PhysicalDrive0`
-/// или файл образа).
-///
-/// * Для логического тома сверяется буква диска цели.
-/// * Для физического диска цель отклоняется, если её том размещён на этом
-///   диске (номера берутся из `volume_disk_numbers`); если диск цели
-///   определить не удалось — тоже отказ.
-/// * Для образа сверяется каталог (эвристика).
+/// Защищает от записи на сканируемый том: проверяет, не совпадает ли путь назначения с источником.
 pub fn target_on_source_volume(target: &Path, source_path: &str) -> bool {
     let source = parse_scan_source(source_path);
     match source {
         ScanSource::Path(image) => same_directory_as_image(target, &image),
         ref device => {
-            // Относительные пути → абсолютные, несуществующая цель →
-            // канонизация ближайшего существующего родителя.
+            // Относительные пути → абсолютные, несуществующая цель → канонизация ближайшего родителя.
             let resolved = canonicalize_target(target);
             let drive = drive_letter(&resolved);
             let target_disks: Vec<u32> = match drive {
@@ -313,10 +271,7 @@ impl<'a> RecoveryEngine<'a> {
         RecoveryEngine { device, volume }
     }
 
-    /// Вычислить цепочку кластеров файла (последовательно или по FAT).
-    ///
-    /// Ограничение длины — число кластеров тома (P1-10): цикл в
-    /// повреждённой FAT не даёт больше звеньев.
+    /// Вычисляет цепочку кластеров файла (последовательно или по FAT).
     pub fn clusters_for(&mut self, node: &FileNode) -> IoResult<Vec<u32>> {
         node.cluster_chain(
             self.device,
@@ -327,14 +282,7 @@ impl<'a> RecoveryEngine<'a> {
         )
     }
 
-    /// Восстановить файл `node` в каталог `target_dir`.
-    ///
-    /// * `device_path` — путь сканируемого устройства/образа (для проверки
-    ///   совпадения с целевым томом);
-    /// * `source_path` — полный путь узла в дереве (для отчёта).
-    ///
-    /// Возвращает результат с детальной статистикой; частичные повреждения
-    /// не прерывают процесс — битые сектора заполняются нулями.
+    /// Восстанавливает файл `node` в каталог `target_dir`.
     pub fn recover_node(
         &mut self,
         node: &FileNode,
@@ -423,9 +371,7 @@ impl<'a> RecoveryEngine<'a> {
             }
         };
 
-        // P1-9: FAT-цепочка короче data_length (FAT обрезана/битая) —
-        // читаем файл как непрерывный от first_cluster и помечаем это
-        // в отчёте.
+        // FAT-цепочка короче data_length — читаем файл как непрерывный от first_cluster и помечаем это в отчёте.
         let mut contiguous_fallback = false;
         let needed = node.data_length.div_ceil(self.volume.cluster_size.max(1));
         if !node.no_fat_chain && (clusters.len() as u64) < needed {
@@ -440,9 +386,7 @@ impl<'a> RecoveryEngine<'a> {
         let target_name = unique_name(target_dir, &node.name, used_names);
         let target_file = target_dir.join(&target_name);
 
-        // Открываем через `create_new`: существующий файл никогда не
-        // перезаписывается, даже если он появился после проверки имён.
-        // При отказе просто возвращаем ошибку — чужой файл не трогаем.
+        // Открываем через `create_new`, чтобы никогда не перезаписать существующий файл.
         let file = match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -463,12 +407,11 @@ impl<'a> RecoveryEngine<'a> {
         };
 
         let expected = node.data_length;
-        // P1-12: байты за ValidDataLength на диске недостоверны.
+        // Байты за ValidDataLength на диске недостоверны.
         let valid = node.valid_data_length.min(expected);
         let (written, damaged, failure) = self.copy_clusters(&clusters, expected, valid, file);
 
-        // Пустой результат при полном отказе — удаляем файл-заглушку
-        // (файл создан нами через `create_new` выше).
+        // При полном отказе удаляем файл-заглушку, созданный через `create_new`.
         if written == 0 && failure.is_some() {
             let _ = fs::remove_file(&target_file);
             return FileResult {
@@ -493,11 +436,7 @@ impl<'a> RecoveryEngine<'a> {
         }
     }
 
-    /// Непрерывная цепочка от `first_cluster` длиной `needed` кластеров,
-    /// не выходящая за край кластерной кучи `2..=cluster_count + 1` (P1-9).
-    ///
-    /// Пустая, если `first_cluster` сам вне кучи — тогда вызывающий
-    /// оставляет исходную цепочку.
+    /// Строит непрерывную цепочку от `first_cluster` длиной `needed` кластеров в пределах кластерной кучи.
     fn contiguous_clusters(&self, first_cluster: u32, needed: u64) -> Vec<u32> {
         let last_valid = self.volume.boot.cluster_count.saturating_add(1);
         if first_cluster < 2 || first_cluster > last_valid {
@@ -508,19 +447,7 @@ impl<'a> RecoveryEngine<'a> {
         (0..n).map(|i| first_cluster + i).collect()
     }
 
-    /// Последовательное копирование кластеров в открытый файл с посекторным
-    /// откатом.
-    ///
-    /// При ошибке чтения блока сектора читаются поштучно; сбойные сектора
-    /// записываются нулями, файл помечается повреждённым, чтение продолжается.
-    ///
-    /// Байты начиная с `valid` (ValidDataLength, P1-12) заменяются нулями:
-    /// за границей достоверных данных на диске может лежать что угодно.
-    ///
-    /// `file` должен быть открыт на запись вызывающим кодом (см.
-    /// `create_new` в [`Self::recover_node`]).
-    ///
-    /// Возвращает `(байт_записано, повреждён, причина_отказа)`.
+    /// Последовательно копирует кластеры в файл с посекторным откатом при ошибках чтения.
     fn copy_clusters(
         &mut self,
         clusters: &[u32],
@@ -554,8 +481,7 @@ impl<'a> RecoveryEngine<'a> {
             let mut buf = vec![0u8; chunk_len];
             match self.read_block_resilient(offset, &mut buf, sector_size) {
                 Ok(true) => {
-                    // Полностью прочитано — счётчик подряд идущих ошибок
-                    // сбрасывается (P0-4): единичные сбои не должны копиться.
+                    // Полностью прочитано — счётчик подряд идущих ошибок сбрасывается.
                     consecutive_failures = 0;
                 }
                 Ok(false) => {
@@ -589,8 +515,7 @@ impl<'a> RecoveryEngine<'a> {
                 }
             }
 
-            // P1-12: байты за ValidDataLength на диске недостоверны —
-            // пишем нули, размер файла при этом не уменьшается.
+            // Байты за ValidDataLength недостоверны — пишем нули, не уменьшая размер файла.
             if valid < expected {
                 let zero_from = valid.saturating_sub(written) as usize;
                 if zero_from < buf.len() {
@@ -627,11 +552,7 @@ impl<'a> RecoveryEngine<'a> {
         (written, damaged, failure)
     }
 
-    /// Чтение блока с посекторным откатом.
-    ///
-    /// Возвращает `Ok(true)` — всё прочитано без единой ошибки,
-    /// `Ok(false)` — часть секторов заменена нулями (ошибка или короткое
-    /// чтение), `Err` — блок не читается вовсе.
+    /// Читает блок с посекторным откатом: `Ok(true)` — всё прочитано, `Ok(false)` — часть секторов заменена нулями.
     fn read_block_resilient(
         &mut self,
         offset: u64,
@@ -654,12 +575,7 @@ impl<'a> RecoveryEngine<'a> {
         }
     }
 
-    /// Посекторное чтение блока: сбойные сектора заменяются нулями.
-    ///
-    /// Возвращает `Ok(true)` только если **ни один** сектор не дал ошибки
-    /// и не прочитался коротко: раньше здесь возвращалось `Ok(any_ok)` —
-    /// один битый сектор среди удачных считался успехом, и файл
-    /// помечался целым (ложный успех при частично повреждённом кластере).
+    /// Посекторно читает блок: сбойные сектора заменяются нулями.
     fn read_sector_by_sector(
         &mut self,
         offset: u64,
@@ -678,7 +594,7 @@ impl<'a> RecoveryEngine<'a> {
                     all_failed = false;
                 }
                 Ok(n) => {
-                    // частично — остальное нулями (короткое чтение = сбой).
+                    // Короткое чтение: частично копируем, остальное нулями.
                     buf[pos..pos + n].copy_from_slice(&sector[..n]);
                     for b in buf[pos + n..pos + len].iter_mut() {
                         *b = 0;
@@ -706,13 +622,7 @@ impl<'a> RecoveryEngine<'a> {
     }
 }
 
-/// Уникальное имя файла в целевой директории (без перезаписи).
-///
-/// Имя сначала санитизируется ([`crate::dir_entry::sanitize_file_name`]),
-/// затем, если оно занято, к нему добавляется счётчик `name (1).ext`.
-/// После исчерпания счётчика берётся имя с уникальным токеном
-/// (pid + атомарный счётчик) — существующий путь не возвращается никогда;
-/// окончательную гарантию даёт открытие файла через `create_new`.
+/// Возвращает уникальное имя в целевой директории: санитизированное, при занятости — с счётчиком или токеном.
 fn unique_name(dir: &Path, name: &str, used: &mut HashSet<String>) -> String {
     let sanitized = sanitize_file_name(name);
     let (stem, ext) = split_name(&sanitized);
@@ -737,9 +647,6 @@ fn unique_name(dir: &Path, name: &str, used: &mut HashSet<String>) -> String {
 const UNIQUE_COUNTER_LIMIT: u32 = 10_000;
 
 /// Имя после исчерпания счётчика: `stem (pid_n)ext`.
-///
-/// Каждый кандидат проверяется по `used` и по диску; каталог содержит
-/// конечное число файлов, а кандидаты различны, поэтому цикл завершается.
 fn token_name(dir: &Path, stem: &str, ext: &str, used: &HashSet<String>) -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
@@ -766,10 +673,7 @@ fn split_name(name: &str) -> (String, String) {
     }
 }
 
-/// Относительный путь узла в целевом дереве: компоненты пути источника
-/// санитизируются **по отдельности** ([`sanitize_file_name`]) — `..`, `.`,
-/// пустые и запрещённые компоненты не могут вывести запись за пределы
-/// целевой папки (P3-1: структура папок).
+/// Строит относительный путь узла, санитизируя каждый компонент отдельно.
 fn sanitized_relative_path(source_path: &str) -> PathBuf {
     source_path
         .split('/')
@@ -778,10 +682,7 @@ fn sanitized_relative_path(source_path: &str) -> PathBuf {
         .collect()
 }
 
-/// Пакетное восстановление выбранных узлов.
-///
-/// Не прерывается при ошибках: каждый файл обрабатывается независимо,
-/// результаты собираются в [`RecoveryReport`].
+/// Пакетно восстанавливает выбранные узлы, не прерываясь при ошибках.
 pub fn batch_recover(
     fs: &VirtualFileSystem,
     device: &mut dyn BlockDevice,
@@ -793,14 +694,7 @@ pub fn batch_recover(
     batch_recover_with(fs, device, volume, indices, device_path, target_dir, &mut |_, _| {})
 }
 
-/// Пакетное восстановление с отчётом о прогрессе: `progress(done, total)`
-/// вызывается после каждого обработанного файла.
-///
-/// P3-1: структура папок сохраняется — каждый файл лежит в целевой
-/// папке по своему пути в источнике (`/docs/report.txt` →
-/// `target/docs/report.txt`), каталоги источника (включая пустые)
-/// создаются в целевом дереве. Имена в [`FileResult::target_name`]
-/// относятся к целевой папке и открываются от неё же.
+/// Пакетное восстановление с отчётом о прогрессе `progress(done, total)` после каждого файла.
 pub fn batch_recover_with(
     fs: &VirtualFileSystem,
     device: &mut dyn BlockDevice,
@@ -814,14 +708,12 @@ pub fn batch_recover_with(
         results: Vec::new(),
         target_dir: target_dir.to_path_buf(),
     };
-    // Занятые имена — отдельно на каждый каталог: одно и то же имя в
-    // разных папках конфликта не создаёт.
+    // Занятые имена считаются отдельно для каждого каталога.
     let mut used_names: HashMap<PathBuf, HashSet<String>> = HashMap::new();
     let mut engine = RecoveryEngine::new(device, volume);
     let total = indices.len();
     let mut done = 0usize;
-    // Цель на сканируемом томе: каталоги источника не создаём (запись
-    // на источник запрещена); файлы и так получат SameVolume.
+    // Цель на сканируемом томе — каталоги источника не создаём.
     let target_blocked = target_on_source_volume(target_dir, device_path);
 
     for &index in indices {
@@ -892,14 +784,10 @@ mod tests {
         assert!(!target_on_source_volume(other, "\\\\.\\C:"));
     }
 
-    /// Регрессия: раньше для `\\.\PhysicalDriveN` проверка **всегда**
-    /// возвращала `false` — цель на сканируемом физическом диске не
-    /// отклонялась, и восстановление могло затереть источник.
+    /// Регрессия: цель на сканируемом физическом диске должна отклоняться.
     #[test]
     fn rejects_target_on_scanned_physical_drive() {
-        // Сканируем диск, на котором лежит цель C:\Recovery: либо IOCTL
-        // подтвердил привязку C: к этому диску, либо IOCTL недоступен —
-        // в обоих случаях диск цели не удалось исключить → отказ.
+        // Сканируем диск, на котором лежит цель: диск цели не исключён → отказ.
         let disks = volume_disk_numbers(r"\\.\C:");
         let scanned = disks.first().copied().unwrap_or(0);
         assert!(target_on_source_volume(
@@ -913,9 +801,7 @@ mod tests {
     fn allows_target_on_another_physical_drive() {
         let disks = volume_disk_numbers(r"\\.\C:");
         if disks.is_empty() {
-            // IOCTL запрещён без прав администратора: диск цели определить
-            // не удалось → отказ по правилам безопасности. Кейс «разрешено»
-            // покрыт чистой функцией `target_conflicts` ниже.
+            // Без прав администратора IOCTL запрещён — диск цели определить не удалось, тест пропускаем.
             return;
         }
         let other = (0..1024u32)
@@ -987,8 +873,7 @@ mod tests {
         assert_eq!(parse_scan_source("PhysicalDrive3"), ScanSource::Path("PhysicalDrive3".into()));
     }
 
-    /// Хостойные имена санитизируются перед `join`: выхода за пределы
-    /// целевой папки и создания имён с запрещёнными символами быть не должно.
+    /// Враждебные имена санитизируются перед `join`, оставаясь внутри целевой папки.
     #[test]
     fn unique_name_sanitizes_hostile_names() {
         let dir = std::env::temp_dir();
@@ -1017,8 +902,7 @@ mod tests {
         }
     }
 
-    /// После исчерпания счётчика `unique_name` не возвращает существующий
-    /// путь (раньше возвращался последний занятый кандидат).
+    /// После исчерпания счётчика `unique_name` не возвращает существующий путь.
     #[test]
     fn unique_name_never_returns_taken_path_after_counter_exhaustion() {
         let dir = std::env::temp_dir();
@@ -1036,8 +920,7 @@ mod tests {
         assert!(!dir.join(&name).exists(), "путь не должен существовать: {name}");
     }
 
-    /// Целевой файл открывается через `create_new`: существующий файл никогда
-    /// не перезаписывается, даже если он появился после проверки имён.
+    /// Целевой файл открывается через `create_new` и никогда не перезаписывается.
     #[test]
     fn recovery_never_overwrites_existing_file() {
         let (base, img_path, mut device, mut volume, out) = recovery_fixture("no_overwrite");
@@ -1069,8 +952,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// Регрессия: `..\..\x`, `C:\x`, `a:b`, `CON.txt`, `<no name>` создают
-    /// обычные файлы строго внутри целевой папки.
+    /// Регрессия: враждебные имена создают файлы строго внутри целевой папки.
     #[test]
     fn hostile_names_create_files_inside_target_dir() {
         let (base, img_path, mut device, mut volume, out) = recovery_fixture("hostile");
@@ -1115,9 +997,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// Общая обвязка: образ тестового тома + открытый том + целевая папка
-    /// в отдельном каталоге (образ лежит в родителе — эвристика «тот же
-    /// каталог» не срабатывает, target лежит в подкаталоге `out`).
+    /// Общая обвязка: образ тестового тома, открытый том и целевая папка в отдельном каталоге.
     fn recovery_fixture(tag: &str) -> (PathBuf, PathBuf, ImageFileDevice, Volume, PathBuf) {
         let img = crate::testimg::Layout::default().build();
         let base = std::env::temp_dir().join(format!("exfat_{tag}_{}", std::process::id()));
@@ -1151,9 +1031,7 @@ mod tests {
         }
     }
 
-    /// Несуществующая цель: канонизируется ближайший существующий родитель,
-    /// относительные пути приводятся к абсолютным — буква диска определяется
-    /// даже до создания целевой папки.
+    /// Несуществующая цель: канонизируется ближайший существующий родитель, относительные пути становятся абсолютными.
     #[test]
     fn resolves_drive_of_missing_and_relative_targets() {
         let missing = canonicalize_target(Path::new(r"C:\definitely\missing\out_dir"));
@@ -1197,12 +1075,7 @@ mod tests {
         assert!(text.contains("Clusters overwritten"));
     }
 
-    /// Устройство-заглушка с управляемыми сбоями чтения.
-    ///
-    /// * `dead` — диапазоны, которые не читаются вообще (падает и блочное
-    ///   чтение, и посекторное);
-    /// * `block_only` — диапазоны, где падает только блочное чтение
-    ///   (длина больше сектора): посекторный откат читает их успешно.
+    /// Устройство-заглушка с управляемыми сбоями чтения в указанных диапазонах.
     struct FaultyDevice {
         inner: ImageFileDevice,
         dead: Vec<(u64, u64)>,
@@ -1260,8 +1133,7 @@ mod tests {
         }
     }
 
-    /// Регрессия (P0-4): один сбойный сектор в кластере не должен давать
-    /// ложный успех — файл помечается повреждённым, сектор — нулями.
+    /// Регрессия: один сбойный сектор в кластере помечает файл повреждённым.
     #[test]
     fn single_bad_sector_marks_file_damaged() {
         let (base, img_path, device, mut volume, out) = recovery_fixture("bad_sector");
@@ -1322,16 +1194,13 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// P1-9: FAT-цепочка короче `data_length` (FAT обрезана) — файл
-    /// читается как непрерывный от `first_cluster`, и это помечается
-    /// в отчёте (`contiguous_fallback`).
+    /// Короткая FAT-цепочка: файл читается непрерывно от `first_cluster` и помечается в отчёте.
     #[test]
     fn short_fat_chain_reads_contiguous_and_marks_report() {
         let (base, img_path, mut device, mut volume, out) = recovery_fixture("short_chain");
         fs::create_dir_all(&out).expect("out");
 
-        // deleted.docx: кластер 6, FAT[6] = EOC — цепочка из одного
-        // кластера, но data_length требует 2 кластера.
+        // deleted.docx: кластер 6, FAT[6] = EOC — цепочка из одного кластера, а data_length требует два.
         let node = FileNode {
             name: "deleted.docx".to_string(),
             attributes: 0x20,
@@ -1373,15 +1242,13 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// Регрессия (P0-4): после каждого успешного чтения счётчик подряд
-    /// идущих ошибок сбрасывается — единичные сбои не обрывают чтение.
+    /// Регрессия: после успешного чтения счётчик подряд идущих ошибок сбрасывается.
     #[test]
     fn successful_read_resets_failure_counter() {
         let (base, img_path, device, mut volume, out) = recovery_fixture("fail_counter");
         fs::create_dir_all(&out).expect("out");
 
-        // Кластеры 10, 11, 13 нечитаемы вовсе; кластер 12 читается только
-        // посекторно (блоковое чтение падает); кластер 14 читается нормально.
+        // Кластеры 10, 11, 13 нечитаемы, кластер 12 — только посекторно, кластер 14 — нормально.
         let offset_of = |n: u32| volume.cluster_offset(n).expect("смещение кластера");
         let dead: Vec<(u64, u64)> = [10u32, 11, 13]
             .map(|n| {
@@ -1422,8 +1289,7 @@ mod tests {
             &mut used,
         );
 
-        // Без сброса счётчика чтение прервалось бы ошибкой на кластере 13
-        // (ошибки 10, 11 + успех 12 не обнуляли бы счётчик).
+        // Без сброса счётчика чтение прервалось бы ошибкой на кластере 13.
         assert!(
             result.is_success(),
             "счётчик ошибок не должен обрывать чтение: {:?}",

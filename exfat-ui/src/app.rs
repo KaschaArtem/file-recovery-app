@@ -22,9 +22,7 @@ pub enum Screen {
     FileManager,
 }
 
-/// Открытая сессия: устройство + том + дерево файлов.
-///
-/// Перемещается в фоновый поток восстановления и возвращается обратно.
+/// Сессия сканирования: устройство, том и дерево файлов для потока восстановления.
 pub struct Session {
     pub device_path: String,
     pub device: Box<dyn BlockDevice>,
@@ -49,7 +47,7 @@ pub enum RecoverMsg {
     /// Прогресс: обработано файлов из общего числа.
     Progress(usize, usize),
     Done(RecoveryReport, Box<Session>),
-    /// Ошибка; сессия возвращается, чтобы пользователь мог исправить путь.
+    /// Ошибка; сессия возвращается в UI.
     Failed(String, Box<Session>),
 }
 
@@ -67,13 +65,10 @@ pub struct App {
     pub devices: Vec<DetectedDevice>,
     pub devices_rx: Option<Receiver<DevicesMsg>>,
     pub selected_device: Option<usize>,
-    /// HWND главного окна (0 — не получен): владелец нативного диалога
-    /// выбора файла. Обновляется каждый кадр из `eframe::Frame`.
+    /// HWND главного окна: владелец нативного диалога выбора файла.
     pub native_hwnd: usize,
     pub notice: Option<String>,
-    /// Флажок «Carving» на экране выбора диска (под большой кнопкой Open):
-    /// искать сигнатуры JPEG/PNG/PDF/ZIP в свободном пространстве при
-    /// сканировании (папка $CarvedFiles).
+    /// Флажок «Carving»: искать сигнатуры файлов в свободном пространстве.
     pub carve: bool,
 
     // --- Сканирование ---
@@ -102,8 +97,6 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // Тёмная тема по умолчанию — меньше нагрузки на глаза при работе
-        // с большими таблицами.
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         Self::new_headless()
     }
@@ -164,8 +157,7 @@ impl App {
         self.session = None;
         self.checked.clear();
 
-        // Карвинг — только по флажку с экрана выбора диска: без него
-        // сканирование лишь читает дерево файлов ($CarvedFiles не будет).
+        // Карвинг управляется флажком с экрана выбора диска.
         scan_thread::spawn(path, kind, self.carve, tx);
     }
 
@@ -319,8 +311,7 @@ impl App {
         }
     }
 
-    /// Отрисовать текущий экран (вызывается из `eframe::App::update`
-    /// и из headless-тестов).
+    /// Отрисовать текущий экран.
     pub fn render(&mut self, ctx: &egui::Context) {
         self.poll(ctx);
 
@@ -334,19 +325,12 @@ impl App {
         }
     }
 
-    /// Перейти в каталог `index`.
-    ///
-    /// Заодно дерево приводится в каноническое состояние: раскрыты только
-    /// `index` и его предки до корня, все остальные ветки свёрнуты. Поэтому
-    /// при переходе строка каталога и его родители всегда на виду, а чужие
-    /// ветки не засоряют дерево. Повторный клик по уже открытому каталогу
-    /// (в том числе по корневой строке) просто возвращает это состояние.
+    /// Переход в каталог `index` со сворачиванием чужих веток.
     pub fn select_dir(&mut self, index: usize) {
         self.selected_dir = index;
         self.expanded.clear();
 
-        // Идём от каталога вверх, пока не упрёмся в корень (у корня
-        // родителя нет — цепочка предков заканчивается).
+        // Поднимаемся от каталога к корню.
         let mut cursor = Some(index);
         let mut steps = 0;
         while let Some(i) = cursor {
@@ -362,8 +346,7 @@ impl App {
                 .filter(|&p| p != i);
         }
 
-        // Корень раскрыт всегда: если цепочка предков оборвалась (битый
-        // узел без parent), текущий каталог всё равно должен быть виден.
+        // Корень раскрыт всегда.
         if let Some(session) = &self.session {
             self.expanded.insert(session.fs.root);
         }
@@ -395,7 +378,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        // HWND окна нужен нативному диалогу выбора файла (см. `file_dialog`).
+        // HWND нужен нативному диалогу выбора файла.
         self.native_hwnd = crate::file_dialog::owner_hwnd(frame);
         self.render(ctx);
     }
@@ -655,8 +638,7 @@ mod tests {
         }
     }
 
-    /// Карвинг запускается только при выставленном флажке `App::carve`
-    /// (галочка на экране выбора диска под большой кнопкой Open).
+    /// Карвинг запускается только при выставленном флажке `App::carve`.
     #[test]
     fn start_scan_carving_follows_flag() {
         let path = temp_image("carve_flag.img");
@@ -664,11 +646,10 @@ mod tests {
         let mut app = App::new_headless();
         app.devices_rx = None;
 
-        // По умолчанию флажок установлен — прежнее поведение сохраняется.
+        // По умолчанию флажок установлен.
         assert!(app.carve, "карвинг должен быть включён по умолчанию");
 
-        // Флаг снят: дерево читается, сигнатуры в свободном пространстве
-        // не ищутся.
+        // Флаг снят: дерево читается, сигнатуры в свободном пространстве не ищутся.
         app.carve = false;
         app.start_scan(path.clone(), exfat_core::scan::DeviceKind::Image);
         let session = scan_via_app(&mut app, &ctx);
@@ -731,7 +712,7 @@ mod tests {
             .expect("восстановленный файл");
         assert_eq!(restored, b"Hello, exFAT!");
 
-        // Сессия возвращена — можно продолжать работу.
+        // Сессия возвращена.
         assert!(!back.fs.nodes.is_empty());
         assert_eq!(back.device_path, path);
 

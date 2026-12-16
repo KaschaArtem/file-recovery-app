@@ -8,9 +8,6 @@ use exfat_core::recovery::{batch_recover_with, target_on_source_volume};
 use crate::app::{RecoverMsg, Session};
 
 /// Запустить восстановление в отдельном потоке.
-///
-/// Сессия (устройство + том + дерево) перемещается в поток и возвращается
-/// обратно вместе с отчётом, чтобы UI мог продолжить работу.
 pub fn spawn(
     session: Session,
     indices: Vec<usize>,

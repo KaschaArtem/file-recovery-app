@@ -1,11 +1,4 @@
-//! Разбор MBR и GPT (Master Boot / GUID Partition Table) для поиска
-//! exFAT-раздела.
-//!
-//! Реальные носители почти всегда разбиты на разделы: сектор 0 содержит MBR
-//! с таблицей разделов, а VBR файловой системы лежит в первом секторе
-//! раздела. Утилита должна уметь читать и такой диск, и «superfloppy»
-//! (образ без таблицы разделов, VBR сразу в секторе 0), и диск с GPT
-//! ([`crate::gpt`], P3-2).
+//! Разбор MBR и GPT для поиска exFAT-раздела.
 
 use crate::gpt::GptTable;
 
@@ -22,20 +15,12 @@ pub struct PartitionEntry {
     pub sector_count: u32,
 }
 
-/// Типы разделов, в которых может оказаться exFAT.
-///
-/// `0x07` — NTFS/exFAT/HPFS (так Windows размечает exFAT-разделы);
-/// `0x0B`/`0x0C` — FAT32; `0x0E` — FAT16 LBA. Финальное решение всё равно
-/// принимается проверкой VBR: здесь — только порядок опроса кандидатов.
+/// Проверяет, что тип раздела может содержать exFAT.
 pub fn looks_like_exfat(type_code: u8) -> bool {
     matches!(type_code, 0x07 | 0x0B | 0x0C | 0x0E)
 }
 
-/// Разобрать MBR из первого сектора диска.
-///
-/// Возвращает `Some(...)` при наличии подписи `0xAA55` на смещении 510
-/// (даже если записей разделов нет), и `None` — если сектор не является MBR.
-/// Невалидные записи (нулевой тип, нулевой LBA или длина) отбрасываются.
+/// Разбирает MBR из первого сектора, `None` — подписи `0xAA55` нет.
 pub fn parse(sector: &[u8]) -> Option<Vec<PartitionEntry>> {
     if sector.len() < 512 {
         return None;
@@ -67,14 +52,7 @@ pub fn parse(sector: &[u8]) -> Option<Vec<PartitionEntry>> {
     Some(out)
 }
 
-/// Кандидаты на расположение VBR: сектор 0, разделы GPT и разделы MBR.
-///
-/// Сектор 0 возвращается всегда и первым — даже если он обнулён или
-/// повреждён (P0-6): на superfloppy-томе основной Region может быть
-/// уничтожен, а валидный VBR остаётся в Backup Region (сектора 12–23).
-/// Затем идут разделы GPT (P3-2): сначала Microsoft Basic Data — так
-/// Windows размечает exFAT/NTFS, — затем остальные типы. Далее разделы MBR
-/// с типами exFAT вперёд. Дубликаты отбрасываются.
+/// Собирает кандидатов на VBR: сектор 0, затем GPT, затем MBR, без дубликатов.
 pub fn volume_candidates(sector0: &[u8], gpt: Option<&GptTable>) -> Vec<u64> {
     let mut bases: Vec<u64> = vec![0];
     if let Some(table) = gpt {
@@ -182,9 +160,7 @@ mod tests {
         assert!(bases.contains(&2048));
     }
 
-    /// P3-2: разделы GPT попадают в кандидаты — сначала Microsoft Basic
-    /// Data, затем прочие типы; protective MBR (запись 0xEE) замыкает
-    /// список, сектор 0 остаётся первым.
+    /// GPT-разделы попадают в кандидаты, сектор 0 остаётся первым.
     #[test]
     fn gpt_partitions_are_candidates() {
         let mut sector0 = vec![0u8; 512];
@@ -219,8 +195,7 @@ mod tests {
         assert_eq!(volume_candidates(&sector0, None), vec![0, 1]);
     }
 
-    /// P0-6: обнулённый сектор 0 остаётся кандидатом — том может
-    /// открываться из Backup Region (сектора 12–23).
+    /// Обнулённый сектор 0 остаётся кандидатом.
     #[test]
     fn zeroed_sector_zero_is_still_a_candidate() {
         assert_eq!(volume_candidates(&[0u8; 512], None), vec![0]);

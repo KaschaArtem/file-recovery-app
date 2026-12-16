@@ -1,4 +1,4 @@
-//! Screen 3: modal recovery report window.
+//! Экран 3: модальное окно отчёта о восстановлении.
 
 use eframe::egui;
 
@@ -101,7 +101,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             ui.separator();
             ui.add_space(6.0);
 
-            // --- Actions ---
+            // --- Действия ---
             ui.horizontal(|ui| {
                 if ui.button("Open folder").clicked() {
                     std::fs::create_dir_all(&target_dir).ok();

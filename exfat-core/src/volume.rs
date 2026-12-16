@@ -1,7 +1,4 @@
-//! Открытый том exFAT: VBR (с фоллбэком на Backup), FAT, Bitmap, Up-case.
-//!
-//! `Volume` — точка входа этапа 2: после [`Volume::open`] доступна полная
-//! геометрия тома и системные таблицы, необходимые для обхода каталогов.
+//! Открытый том exFAT: VBR, FAT, Allocation Bitmap и Up-case Table.
 
 use crate::bitmap::AllocationBitmap;
 use crate::boot::{self, BootSector};
@@ -36,17 +33,13 @@ pub struct Volume {
 }
 
 impl Volume {
-    /// Открыть том: определить расположение VBR (superfloppy или раздел MBR),
-    /// проверить контрольную сумму Boot Region (при повреждении — откатиться
-    /// на Backup), загрузить FAT, Allocation Bitmap и Up-case Table из
-    /// корневого каталога.
+    /// Открывает том и загружает его системные таблицы.
     pub fn open(device: &mut dyn BlockDevice) -> Result<Volume, RecoveryError> {
         let sector_size = device.sector_size().max(boot::VBR_MIN_SIZE as u32) as u64;
         let mut sector0 = vec![0u8; sector_size as usize];
         device.read_exact_at(0, &mut sector0)?;
 
-        // Кандидаты: сектор 0 — всегда, даже обнулённый (P0-6), разделы GPT
-        // (P3-2) и разделы MBR.
+        // Кандидаты: сектор 0 (даже обнулённый), затем разделы GPT и MBR.
         let gpt = crate::gpt::load(device);
         let candidates = crate::mbr::volume_candidates(&sector0, gpt.as_ref());
 
@@ -95,9 +88,7 @@ impl Volume {
         let bitmap =
             AllocationBitmap::load(device, &boot, bitmap_spec.0, bitmap_spec.1)
                 .map_err(RecoveryError::Io)?;
-        // P1-13: ошибка загрузки Up-case Table не мешает открытию тома —
-        // таблица остаётся пустой (сравнение имён становится регистрозависимым),
-        // первый кластер сохраняется, чтобы он не попал в $LostFiles.
+        // Ошибка загрузки Up-case Table не мешает открытию тома: таблица остаётся пустой.
         let upcase = UpcaseTable::load(device, &boot, upcase_spec.0, upcase_spec.1)
             .unwrap_or_else(|_| UpcaseTable::empty(upcase_spec.0));
 
@@ -122,10 +113,7 @@ impl Volume {
     }
 }
 
-/// Размеры сектора, которые пробуются при поиске VBR (P0-6): заявленный
-/// устройством (не меньше [`boot::VBR_MIN_SIZE`] — его значение может быть
-/// неверным), затем стандартные 512 и 4096. Та же последовательность
-/// используется для чтения заголовка GPT (P3-2).
+/// Размеры сектора, которые пробуются при поиске VBR: заявленный устройством, затем 512 и 4096.
 pub(crate) fn sector_sizes_to_try(device: &dyn BlockDevice) -> Vec<u64> {
     let mut sizes = vec![device.sector_size().max(boot::VBR_MIN_SIZE as u32) as u64];
     for size in [512u64, 4096u64] {
@@ -136,9 +124,7 @@ pub(crate) fn sector_sizes_to_try(device: &dyn BlockDevice) -> Vec<u64> {
     sizes
 }
 
-/// Прочитать VBR по байтовому смещению `offset` (буфер `read_size` байт).
-///
-/// `None` — чтение не удалось или прочитано меньше [`boot::VBR_MIN_SIZE`].
+/// Читает VBR по смещению `offset`; `None` — чтение не удалось.
 fn read_vbr(device: &mut dyn BlockDevice, offset: u64, read_size: u64) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; read_size.max(boot::VBR_MIN_SIZE as u64) as usize];
     match device.read_at(offset, &mut buf) {
@@ -158,13 +144,7 @@ pub(crate) enum BootSearch {
     NotParsed(ParseError),
 }
 
-/// Размеры сектора, с которыми пробуется Backup Region (P1-11).
-///
-/// Если основной VBR разобрался — в первую очередь его размер сектора:
-/// Backup Region лежит ровно через 12 секторов тома от начала. Далее —
-/// единица, с которой читался основной VBR, и стандартные 512/4096: для
-/// образов геометрия диска неизвестна, а LBA раздела может быть записан
-/// в любой из этих единиц.
+/// Размеры сектора для пробного чтения Backup Region.
 fn backup_sector_sizes(main: Option<u64>, unit: u64) -> Vec<u64> {
     let mut sizes = Vec::new();
     if let Some(size) = main {
@@ -178,24 +158,13 @@ fn backup_sector_sizes(main: Option<u64>, unit: u64) -> Vec<u64> {
     sizes
 }
 
-/// Найти валидный VBR тома, начиная с сектора `base` (P0-6, P1-11).
-///
-/// Один и тот же алгоритм используют [`Volume::open`] и [`crate::scan::probe`]:
-/// для каждого пробуемого размера сектора (512 и 4096, см.
-/// [`sector_sizes_to_try`]) LBA кандидата переводится в байты этой
-/// единицей — так для образов пробуется и 512, и 4096; затем парсится
-/// основной VBR и проверяется сумма Main Boot Region **по размеру сектора
-/// самого тома** (`boot.bytes_per_sector()`), затем — VBR из Backup Region
-/// (через 12 секторов тома от начала). Геометрия возвращается из того VBR,
-/// который прошёл проверку: при [`BootSource::Backup`] — из backup, а не из
-/// основного; `base_sector` всегда — начало тома в секторах тома (а не в
-/// единицах LBA и не Backup Region).
+/// Ищет валидный VBR тома, начиная с сектора `base`.
 pub(crate) fn find_boot(device: &mut dyn BlockDevice, base: u64) -> BootSearch {
     let mut any_parsed = false;
     let mut last_error: Option<ParseError> = None;
 
     for unit in sector_sizes_to_try(device) {
-        // Начало тома: LBA кандидата в пробуемой единице (P1-11).
+        // Начало тома: LBA кандидата в пробуемой единице.
         let start = base.saturating_mul(unit);
 
         // Основной Boot Region (секторы base..base+11 тома).
@@ -217,8 +186,7 @@ pub(crate) fn find_boot(device: &mut dyn BlockDevice, base: u64) -> BootSearch {
             }
         }
 
-        // Фоллбэк на Backup Boot Region: читается и парсится собственный VBR
-        // через 12 секторов тома — его геометрия и становится геометрией тома.
+        // Фоллбэк на Backup Boot Region через 12 секторов тома.
         for sector_size in backup_sector_sizes(main_sector_size, unit) {
             let backup = start + 12 * sector_size;
             let Some(vbr) = read_vbr(device, backup, sector_size) else {
@@ -250,11 +218,7 @@ pub(crate) fn find_boot(device: &mut dyn BlockDevice, base: u64) -> BootSearch {
 /// Спецификация системной записи: (первый кластер, длина в байтах).
 type EntrySpec = (u32, u64);
 
-/// Прочитать корневой каталог и найти записи:
-/// `0x81` Allocation Bitmap, `0x82` Up-case Table, `0x83` Volume Label.
-///
-/// Это минимальный скан, нужный для загрузки системных таблиц; полный
-/// разбор каталогов выполняется на этапе 3.
+/// Читает корневой каталог и ищет системные записи `0x81`, `0x82`, `0x83`.
 fn read_system_entries(
     device: &mut dyn BlockDevice,
     boot: &BootSector,
@@ -266,8 +230,7 @@ fn read_system_entries(
         ));
     }
 
-    // Корень обычно не фрагментирован (запись в FAT может быть затёрта) —
-    // читаем последовательно, ограничиваясь 64 кластерами (256 КиБ).
+    // Корень читаем последовательно, ограничиваясь 64 кластерами.
     const MAX_ROOT_CLUSTERS: u64 = 64;
     let cluster_size = boot.cluster_size() as u64;
     let mut offset = boot.cluster_offset(root_cluster).ok_or_else(|| {

@@ -1,38 +1,18 @@
-//! Разбор GPT (GUID Partition Table) для поиска exFAT-раздела.
-//!
-//! Носители, размеченные под UEFI, почти всегда используют GPT: сектор 0
-//! содержит только protective MBR (одна запись типа `0xEE`), а настоящая
-//! таблица разделов лежит в LBA 1 (заголовок) и LBA 2+ (записи). Без
-//! поддержки GPT такие диски не находятся вообще — `mbr::parse` видит
-//! только protective-запись, которая не является томом.
-//!
-//! Политика проверок:
-//! * заголовок принимается только с сигнатурей `EFI PART` и сходящимся
-//!   CRC-32 (UEFI: поле CRC считается по заголовку с обнулённым полем);
-//! * CRC-32 самой таблицы записей **не** проверяется: повреждённая таблица
-//!   всё равно может содержать валидные LBA, а каждый кандидат в итоге
-//!   проверяется парсингом VBR ([`crate::volume`]) — ложных срабатываний
-//!   это не даёт;
-//! * записи с нулевым типом (свободные) и с невозможным диапазоном
-//!   (`first_lba == 0`, `last < first`) отбрасываются.
+//! Разбор GPT для поиска exFAT-раздела.
 
 use crate::device::BlockDevice;
 use crate::util::{is_zero, le_u32, le_u64};
 
-/// Microsoft Basic Data Partition (`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`).
-///
-/// GUID в порядке байтов GPT: первые три поля little-endian. Так Windows
-/// размечает на GPT и exFAT, и NTFS — финальное решение о файловой системе
-/// всё равно принимает проверка VBR, здесь — только порядок опроса.
+/// Тип раздела Microsoft Basic Data.
 pub const BASIC_DATA_GUID: [u8; 16] = [
     0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7,
 ];
 
-/// Разумный потолок числа записей: стандартные таблицы содержат 128 записей.
+/// Потолок числа записей таблицы.
 const MAX_ENTRIES: u32 = 4096;
-/// Потолок размера таблицы записей в байтах — защита от мусорных заголовков.
+/// Потолок размера таблицы записей в байтах.
 const MAX_TABLE_BYTES: u64 = 1024 * 1024;
-/// Минимальный размер записи (спецификация UEFI: структура до имени = 128).
+/// Минимальный размер записи.
 const MIN_ENTRY_SIZE: u32 = 128;
 
 /// Одна запись таблицы разделов GPT.
@@ -47,7 +27,7 @@ pub struct GptPartition {
 }
 
 impl GptPartition {
-    /// Microsoft Basic Data Partition — так Windows размечает exFAT/NTFS на GPT.
+    /// Проверяет тип раздела Microsoft Basic Data.
     pub fn is_basic_data(&self) -> bool {
         self.type_guid == BASIC_DATA_GUID
     }
@@ -60,19 +40,14 @@ pub struct GptTable {
     pub partitions: Vec<GptPartition>,
 }
 
-/// Разобранные поля заголовка, необходимые для чтения таблицы записей.
+/// Поля заголовка для чтения таблицы записей.
 struct Header {
     entries_lba: u64,
     entry_count: u32,
     entry_size: u32,
 }
 
-/// Прочитать и разобрать GPT с устройства (P3-2).
-///
-/// `None` — GPT отсутствует или повреждён: это не ошибка, диск может быть
-/// размечен MBR или вообще без разделов. Единица LBA пробуется та же, что
-/// и при поиске VBR ([`crate::volume::sector_sizes_to_try`]): заявленная
-/// устройством, затем 512 и 4096 — для образов геометрия неизвестна.
+/// Читает и разбирает GPT с устройства, `None` — GPT отсутствует или повреждён.
 pub fn load(device: &mut dyn BlockDevice) -> Option<GptTable> {
     for unit in crate::volume::sector_sizes_to_try(device) {
         if let Some(table) = load_at(device, unit) {
@@ -89,7 +64,7 @@ fn load_at(device: &mut dyn BlockDevice, unit: u64) -> Option<GptTable> {
     device.read_exact_at(unit, &mut sector).ok()?;
     let header = parse_header(&sector)?;
 
-    // Таблица записей: entries_lba * unit, размер ограничен заголовком.
+    // Таблица записей по смещению entries_lba * unit.
     let table_len = header.entry_count as usize * header.entry_size as usize;
     let offset = header.entries_lba.checked_mul(unit)?;
     let mut entries = vec![0u8; table_len];
@@ -100,11 +75,7 @@ fn load_at(device: &mut dyn BlockDevice, unit: u64) -> Option<GptTable> {
     })
 }
 
-/// Разобрать заголовок GPT из сектора LBA 1.
-///
-/// `None` — нет сигнатуры `EFI PART`, чужая ревизия, не сходится CRC-32
-/// или поля таблицы невозможны (запись за пределами сектора, нулевой
-/// `entries_lba`, слишком большой размер).
+/// Разбирает заголовок GPT из сектора LBA 1, `None` — заголовок невалиден.
 fn parse_header(sector: &[u8]) -> Option<Header> {
     if sector.get(0..8)? != &b"EFI PART"[..] {
         return None;
@@ -114,7 +85,7 @@ fn parse_header(sector: &[u8]) -> Option<Header> {
         return None;
     }
     let header_size = le_u32(sector, 12)? as usize;
-    // Спецификация: размер заголовка не меньше 92 и не больше сектора.
+    // Размер заголовка от 92 до размера сектора.
     if header_size < 92 || header_size > sector.len() {
         return None;
     }
@@ -145,8 +116,7 @@ fn parse_header(sector: &[u8]) -> Option<Header> {
     })
 }
 
-/// Разобрать сырую таблицу записей: пропустить свободные (нулевой тип)
-/// и записи с невозможным диапазоном секторов.
+/// Разбирает сырую таблицу записей, пропуская свободные и невозможные записи.
 fn parse_entries(entries: &[u8], count: u32, size: u32) -> Vec<GptPartition> {
     let mut out = Vec::new();
     let size = size as usize;
@@ -176,8 +146,7 @@ fn parse_entries(entries: &[u8], count: u32, size: u32) -> Vec<GptPartition> {
     out
 }
 
-/// CRC-32 (ISO 3309 / IEEE 802.3, полином 0xEDB88320) — контрольная сумма
-/// заголовка и таблицы записей GPT (UEFI).
+/// Считает CRC-32 заголовка и таблицы записей GPT.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in data {
@@ -200,8 +169,7 @@ mod tests {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
     }
 
-    /// GUID Microsoft Basic Data в порядке байтов GPT
-    /// (`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`).
+    /// GUID Microsoft Basic Data в порядке байтов GPT (`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`).
     #[test]
     fn basic_data_guid_matches_microsoft_uuid() {
         assert_eq!(
@@ -213,8 +181,7 @@ mod tests {
         );
     }
 
-    /// Сектор заголовка (512 байт) и таблица записей (128 × 128) с одним
-    /// разделом Microsoft Basic Data на LBA 2048..4095.
+    /// Готовит тестовый GPT: заголовок и таблицу с одним разделом.
     fn sample_gpt() -> (Vec<u8>, Vec<u8>) {
         let mut entries = vec![0u8; 128 * 128];
         entries[0..16].copy_from_slice(&BASIC_DATA_GUID);
@@ -288,8 +255,7 @@ mod tests {
     #[test]
     fn skips_unused_and_invalid_entries() {
         let mut entries = vec![0u8; 128 * 4];
-        // Запись 0: нулевой тип — свободна (остаётся нулевой).
-        // Запись 1: валидная.
+        // Запись 0: нулевой тип — свободна; запись 1: валидная.
         entries[128..144].copy_from_slice(&BASIC_DATA_GUID);
         entries[160..168].copy_from_slice(&2048u64.to_le_bytes());
         entries[168..176].copy_from_slice(&4095u64.to_le_bytes());

@@ -7,7 +7,7 @@ use exfat_core::vfs::RecoveryStatus;
 
 use crate::app::{App, Screen};
 
-/// Строка таблицы файлов (владение данными, чтобы не держать заимствование).
+/// Строка таблицы файлов.
 struct Row {
     index: usize,
     name: String,
@@ -16,7 +16,7 @@ struct Row {
     status: RecoveryStatus,
 }
 
-/// Узел дерева каталогов (клонируется, чтобы не конфликтовать с `&mut App`).
+/// Узел дерева каталогов.
 struct TreeItem {
     index: usize,
     name: String,
@@ -29,8 +29,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     egui::TopBottomPanel::top("fm_toolbar").show(ctx, |ui| {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            // Навигация по каталогам — в дереве слева: корневая строка «/»
-            // возвращает в корень, клик по каталогу переходит в него.
+            // Кнопка возвращает на экран выбора диска.
             if ui.button("Back to disk selection").clicked() {
                 app.screen = Screen::DiskSelect;
                 app.session = None;
@@ -89,7 +88,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     .hint_text(r"e.g. D:\recovered")
                     .desired_width(420.0),
             );
-            // Нативный диалог выбора папки — не надо вводить путь вручную.
+            // Нативный диалог выбора папки.
             if ui.button("Browse…").clicked() {
                 if let Some(dir) = crate::file_dialog::pick_directory(app.native_hwnd) {
                     app.target_dir = dir;
@@ -150,10 +149,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         }
                     };
 
-                    // Корневая строка дерева: клик по ней возвращает в
-                    // корневую директорию тома (см. `App::select_dir`).
-                    // Ветки раскрываются/сворачиваются кнопкой +/-, переход —
-                    // кликом по подписи.
+                    // Корневая строка дерева, ведущая в корень тома.
                     let root_item = TreeItem {
                         index: root,
                         name: "/".to_string(),
@@ -189,8 +185,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 let session = app.session.as_ref().unwrap();
                 session.fs.path_of(app.selected_dir)
             };
-            // Глубокий путь не должен вытеснять счётчики справа:
-            // обрезаем троеточием, целиком — во всплывающей подсказке.
+            // Путь обрезается троеточием, целиком показывается во всплывающей подсказке.
             let full = format!("Path: {current_path}");
             let shown = truncate_to_width(ui, &full, ui.available_width() - 340.0);
             let truncated = shown != full;
@@ -215,10 +210,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             .id_salt("file_table")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // Длинное имя не должно растягивать таблицу за пределы
-                // окна: ограничиваем колонку имени шириной панели минус
-                // запас под остальные колонки (чекбокс, размер, состояние,
-                // восстановление + отступы).
+                // Колонка имени ограничена шириной панели с запасом под остальные колонки.
                 let name_max = (ui.available_width() - 370.0).max(60.0);
 
                 egui::Grid::new("file_grid")
@@ -256,11 +248,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                 }
                             }
 
-                            // Без эмодзи: 🗑/📄 не входят в шрифтовый набор
-                            // egui и рисуются квадратом. Удалённые файлы и так
-                            // выделены цветом и колонкой «Состояние».
-                            // Длинное имя обрезаем троеточием, чтобы не
-                            // растягивать колонку за пределы окна.
+                            // Имя обрезается троеточием, удалённые файлы выделяются цветом.
                             let name = truncate_to_width(ui, row.name.as_str(), name_max);
                             let truncated = name != row.name;
                             let response = if row.deleted {
@@ -300,11 +288,7 @@ fn status_style(status: RecoveryStatus) -> (egui::Color32, &'static str) {
     }
 }
 
-/// Обрезать строку под ширину `max_width`, дописав в конец «…».
-///
-/// Ширина измеряется шрифтом egui; если строка помещается целиком,
-/// возвращается оригинал. Для обрезанных строк стоит показывать полный
-/// текст через `Response::on_hover_text`.
+/// Обрезает строку под ширину `max_width` и дописывает «…» в конец.
 fn truncate_to_width(ui: &egui::Ui, text: &str, max_width: f32) -> String {
     if max_width <= 0.0 {
         return String::new();
@@ -323,7 +307,7 @@ fn truncate_to_width(ui: &egui::Ui, text: &str, max_width: f32) -> String {
         return text.to_string();
     }
 
-    // Место под саму «…»: без неё обрезка бессмысленна.
+    // Оставляем место под «…».
     let target = (max_width - measure("…")).max(0.0);
     let chars: Vec<char> = text.chars().collect();
     let (mut lo, mut hi) = (0usize, chars.len()); // lo — влезает, hi — нет
@@ -361,7 +345,7 @@ fn collect_rows(app: &App) -> Vec<Row> {
         .collect()
 }
 
-/// Дочерние узлы каталога (клонирование для разрыва заимствования).
+/// Дочерние узлы каталога.
 fn children_of_session(app: &App, index: usize) -> Vec<TreeItem> {
     match &app.session {
         Some(s) => s
@@ -387,9 +371,7 @@ fn render_tree(ui: &mut egui::Ui, app: &mut App, items: Vec<TreeItem>, depth: us
             ui.add_space(depth as f32 * 12.0);
 
             if item.is_dir {
-                // «+»/«-» вместо ▸/▾: этих глифов нет в шрифтовом наборе egui
-                // (Ubuntu-Light/NotoEmoji/emoji-icon-font) и они рисуются
-                // квадратом.
+                // «+»/«-» вместо ▸/▾: этих глифов нет в шрифтовом наборе egui.
                 let arrow = if expanded { "-" } else { "+" };
                 if ui.small_button(arrow).clicked() {
                     if expanded {
@@ -402,14 +384,12 @@ fn render_tree(ui: &mut egui::Ui, app: &mut App, items: Vec<TreeItem>, depth: us
                 if item.deleted {
                     label.push_str(" (del.)");
                 }
-                // Длинное имя обрезаем троеточием, чтобы панель не уезжала
-                // за правый край; целиком — во всплывающей подсказке.
+                // Длинное имя обрезается троеточием, целиком — во всплывающей подсказке.
                 let shown = truncate_to_width(ui, &label, ui.available_width() - 4.0);
                 let truncated = shown != label;
                 let response = ui.selectable_label(selected, shown);
                 if response.clicked() {
-                    // Переход сворачивает чужие ветки и раскрывает предков
-                    // каталога — включая корневую строку «/».
+                    // Переход сворачивает чужие ветки и раскрывает предков.
                     app.select_dir(item.index);
                 }
                 if truncated {
@@ -451,8 +431,7 @@ mod tests {
             });
         });
 
-        // Длинная строка обрезана, заканчивается троеточием и сильно короче
-        // оригинала (120 px ≈ 15-20 знаков).
+        // Длинная строка обрезана и заканчивается троеточием.
         assert!(long_shown.ends_with('…'), "{long_shown}");
         assert!(
             long_shown.chars().count() < 50,

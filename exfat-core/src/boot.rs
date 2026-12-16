@@ -1,8 +1,4 @@
-//! Разбор Main Boot Sector (VBR) тома exFAT.
-//!
-//! Структуры читаются вручную из байтов (`little-endian`, с проверкой границ),
-//! без `transmute` и без `#[repr(packed)]`-доступа к невыровненной памяти —
-//! это защищает от UB на данных с диска.
+//! Разбор Main Boot Sector (VBR) тома exFAT из сырых байтов.
 
 use crate::error::ParseError;
 use crate::util::{is_zero, le_u16, le_u32, le_u64};
@@ -16,13 +12,7 @@ pub const VBR_MIN_SIZE: usize = 512;
 /// Число секторов Main Boot Region, участвующих в расчёте контрольной суммы.
 pub const BOOT_REGION_SECTORS: usize = 11;
 
-/// Контрольная сумма Main Boot Region (спецификация Microsoft exFAT, §3.4).
-///
-/// `region` — 11 секторов Region подряд (`sector_size * 11` байт).
-/// Алгоритм: **побайтовый** проход `sum = rotate_right(sum, 1) + byte`
-/// (32-битное переполнение). Байты с глобальными индексами 106, 107
-/// (`VolumeFlags`) и 112 (`PercentInUse`) пропускаются — эти поля могут
-/// меняться после форматирования без пересчёта суммы.
+/// Считает контрольную сумму Main Boot Region по спецификации exFAT §3.4.
 pub fn boot_checksum(region: &[u8]) -> u32 {
     let mut sum: u32 = 0;
     for (i, byte) in region.iter().enumerate() {
@@ -35,18 +25,7 @@ pub fn boot_checksum(region: &[u8]) -> u32 {
     sum
 }
 
-/// Проверить контрольную суммy Boot Region, начинающейся с байтового
-/// смещения `region_offset`.
-///
-/// Для основного Region `region_offset` — начало тома, для Backup — начало
-/// тома плюс 12 секторов. `sector_size` — размер сектора **тома**
-/// (`boot.bytes_per_sector()`), а не размер сектора устройства и не
-/// пробуемая единица LBA (P1-11): на образе с неизвестной геометрией диска
-/// эти величины могут различаться.
-///
-/// Сумма считается по 11 секторам Region размера `sector_size`, а 12-й
-/// сектор Region хранит её, повторённую на весь сектор — сверяются все
-/// 32-битные слова.
+/// Проверяет контрольную сумму Boot Region по смещению `region_offset`.
 pub fn verify_boot_checksum(
     device: &mut dyn crate::device::BlockDevice,
     region_offset: u64,
@@ -62,8 +41,7 @@ pub fn verify_boot_checksum(
     }
     let computed = boot_checksum(&region);
 
-    // Сохранённая сумма лежит в 11-м секторе Region (0..10 участвуют в
-    // расчёте, 11 хранит результат) и повторяется на весь сектор.
+    // Сохранённая сумма лежит в 11-м секторе Region и повторяется на весь сектор.
     buf.fill(0);
     device.read_exact_at(
         region_offset + BOOT_REGION_SECTORS as u64 * sector_size,
@@ -117,13 +95,7 @@ pub struct BootSector {
     pub sectors_per_cluster_shift: u8,
     pub number_of_fats: u8,
     pub percent_in_use: u8,
-    /// Первый сектор тома на диске — **в секторах тома**
-    /// ([`Self::bytes_per_sector`]),0 для superfloppy. Вычисляется при
-    /// открытии как байтовое смещение начала тома, разделённое на размер
-    /// сектора тома: единица LBA раздела (512/4096) может отличаться от
-    /// размера сектора самого тома (P1-11). Все смещения
-    /// [`Self::cluster_offset`] и [`Self::fat_offset_bytes`] возвращаются
-    /// в абсолютных байтах диска.
+    /// Первый сектор тома на диске, в секторах тома; 0 для superfloppy.
     pub base_sector: u64,
 }
 
@@ -195,7 +167,7 @@ impl BootSector {
                 got: data.len(),
             })?;
 
-        // Кластерные кластера нумеруются с 2; мусорные значения отбрасываем.
+        // Кластеры нумеруются с 2; мусорные значения отбрасываем.
         if cluster_count > 0 && root_cluster < 2 {
             return Err(ParseError::InvalidField("FirstClusterOfRootDirectory"));
         }
@@ -247,13 +219,9 @@ impl BootSector {
         self.volume_length.saturating_mul(self.bytes_per_sector() as u64)
     }
 
-    /// Байтовое смещение кластера `cluster` на диске (кластеры с 2).
-    ///
-    /// `BaseSector * SectorSize + ClusterHeapOffset * SectorSize +
-    /// (cluster - 2) * ClusterSize` — абсолютное смещение с учётом того,
-    /// что том может находиться внутри раздела MBR.
+    /// Байтовое смещение кластера `cluster` на диске; `None` вне диапазона кучи.
     pub fn cluster_offset(&self, cluster: u32) -> Option<u64> {
-        // P1-8: допустимый диапазон кластерной кучи — 2..=cluster_count + 1.
+        // Допустимый диапазон кластерной кучи — 2..=cluster_count + 1.
         if cluster < 2 || cluster > self.cluster_count.saturating_add(1) {
             return None;
         }
@@ -386,19 +354,13 @@ mod tests {
         // кластер 0/1 не существуют
         assert_eq!(boot.cluster_offset(0), None);
         assert_eq!(boot.cluster_offset(1), None);
-        // P1-8: последний кластер кучи — cluster_count + 1 = 10001;
-        // за границей кучи смещения нет (10001 - 2) * 4096 + 63488.
+        // Последний кластер кучи — cluster_count + 1 = 10001; за границей кучи смещения нет.
         assert_eq!(boot.cluster_offset(10_001), Some(41_019_392));
         assert_eq!(boot.cluster_offset(10_002), None);
         assert_eq!(boot.fat_offset_bytes(), 24 * 512);
     }
 
-    /// Эталонная реализация из спецификации Microsoft exFAT §3.4 — дословно
-    /// как в util-linux `blkid` и ядре Linux:
-    /// `sum = ((sum & 1) ? 0x8000_0000 : 0) + (sum >> 1) + byte`.
-    ///
-    /// Записана намеренно иначе, чем [`boot_checksum`] (без `rotate_right`),
-    /// чтобы тест ловил регрессию при изменении алгоритма.
+    /// Эталонная реализация контрольной суммы из спецификации exFAT §3.4.
     fn reference_checksum(region: &[u8]) -> u32 {
         let mut sum: u32 = 0;
         for (i, byte) in region.iter().enumerate() {
@@ -419,8 +381,7 @@ mod tests {
         }
         assert_eq!(boot_checksum(&region), reference_checksum(&region));
 
-        // Побайтовый проход не теряет хвост, не кратный 4 байтам
-        // (в отличие от обхода по 32-битным словам).
+        // Побайтовый проход не теряет хвост, не кратный 4 байтам.
         assert_eq!(boot_checksum(&[1, 2, 3, 4, 5]), reference_checksum(&[1, 2, 3, 4, 5]));
         assert_ne!(boot_checksum(&[1, 2, 3, 4, 5]), boot_checksum(&[1, 2, 3, 4]));
     }

@@ -1,13 +1,4 @@
 //! Raw Carving — восстановление файлов по сигнатурам в свободном пространстве.
-//!
-//! Файлы, чьи записи в каталогах уничтожены полностью, недоступны через
-//! дерево VFS. Модуль сканирует **свободные** кластеры (по Allocation Bitmap)
-//! и ищет в них начало известных форматов. Найденные файлы попадают в
-//! виртуальную папку `$CarvedFiles`.
-//!
-//! Сканирование выровнено по границам кластеров: реальные файлы начинаются
-//! с кластера, что делает поиск быстрым (проверка первых байт кластера)
-//! и не требует чтения всего свободного пространства по байту.
 
 use crate::device::BlockDevice;
 use crate::error::IoResult;
@@ -20,10 +11,6 @@ const MAX_CARVE_CLUSTERS: usize = 4096;
 /// Сколько кластеров читается за один раз при поиске сигнатур.
 const SCAN_BATCH: usize = 64;
 /// Максимум проверенного свободного пространства за один проход (256 МиБ).
-///
-/// «Базовый» карвинг (roadmap, этап 6) не должен превращать сканирование
-/// в чтение всего свободного места тома — лимит ограничивает время работы,
-/// оставляя дереву каталогов приоритет.
 const MAX_SCAN_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Поддерживаемые форматы для карвинга.
@@ -85,11 +72,7 @@ impl CarveKind {
         })
     }
 
-    /// Расширение файла по его содержимому (P3-3).
-    ///
-    /// Для ZIP структура архива определяет контейнер: OOXML-документы
-    /// (`.docx`, `.xlsx`) используют ту же сигнатуру `PK`, что и `.zip`,
-    /// и различаются только по именам записей архива.
+    /// Определяет расширение файла по его содержимому (для ZIP — по структуре архива).
     pub fn extension_for(self, body: &[u8]) -> &'static str {
         match self {
             CarveKind::Zip => zip_extension(body),
@@ -98,10 +81,6 @@ impl CarveKind {
     }
 
     /// Дополнительные байты после маркера конца.
-    ///
-    /// Маркер не всегда совпадает с концом файла: у PNG после `IEND` идёт
-    /// 4-байтовый CRC, а у ZIP запись EOCD длиннее 4-байтовой сигнатуры
-    /// (22 байта + длина комментария).
     fn trailer_bytes(self, body: &[u8], marker_pos: usize) -> usize {
         match self {
             // CRC чанка IEND.
@@ -141,14 +120,11 @@ pub struct CarveReport {
     pub clusters_scanned: u64,
     /// Общий объём проверенного свободного пространства (байт).
     pub bytes_scanned: u64,
-    /// Достигнут лимит проверенного объёма — сканирование остановлено
-    /// досрочно (см. [`carve_free_space_limited`]).
+    /// Достигнут лимит проверенного объёма — сканирование остановлено досрочно.
     pub scan_limit_reached: bool,
 }
 
-/// Просканировать свободные кластеры тома в поисках сигнатур.
-///
-/// `progress(scanned_clusters, total_free_clusters)` вызывается периодически.
+/// Просканировать свободные кластеры тома в поисках сигнатур, вызывая `progress(done, total)` периодически.
 pub fn carve_free_space(
     device: &mut dyn BlockDevice,
     volume: &Volume,
@@ -157,11 +133,7 @@ pub fn carve_free_space(
     carve_free_space_limited(device, volume, MAX_SCAN_BYTES, progress)
 }
 
-/// Просканировать свободные кластеры с явным лимитом объёма.
-///
-/// Карвинг не должен превращать сканирование в чтение всего свободного
-/// места тома: при достижении `max_scan_bytes` проверка прекращается,
-/// а в отчёте выставляется [`CarveReport::scan_limit_reached`].
+/// Просканировать свободные кластеры с лимитом `max_scan_bytes`: при его достижении проверка прекращается и выставляется [`CarveReport::scan_limit_reached`].
 pub fn carve_free_space_limited(
     device: &mut dyn BlockDevice,
     volume: &Volume,
@@ -173,7 +145,7 @@ pub fn carve_free_space_limited(
     if cluster_count < 3 {
         return Ok(CarveReport::default());
     }
-    // P1-8: валидный диапазон кластеров `2..=cluster_count + 1`.
+    // Валидный диапазон кластеров `2..=cluster_count + 1`.
     let last_cluster = u64::from(cluster_count) + 1;
 
     // Считаем свободные кластеры для отображения прогресса.
@@ -203,10 +175,7 @@ pub fn carve_free_space_limited(
             run_end += 1;
         }
 
-        // Прогон читается пачками по SCAN_BATCH кластеров: следующая
-        // пачка начинается там, где закончилась прочитанная часть, —
-        // остаток прогона не пропускается (раньше чтение части прогона
-        // прыгало сразу на run_end).
+        // Прогон читается пачками по SCAN_BATCH кластеров; следующая пачка начинается там, где закончилась прочитанная часть.
         let mut pos = run_start;
         while pos < run_end && report.files.len() < MAX_CARVED_FILES {
             let take = SCAN_BATCH.min((run_end - pos) as usize);
@@ -221,8 +190,7 @@ pub fn carve_free_space_limited(
                 match device.read_at(offset, dst) {
                     Ok(n) if n >= cluster_size => {}
                     Ok(n) => dst[n..].fill(0),
-                    // Ошибка чтения одного кластера не прерывает прогон:
-                    // кластер считается нулями, сканирование продолжается.
+                    // Ошибка чтения одного кластера не прерывает прогон — кластер считается нулями.
                     Err(_) => dst.fill(0),
                 }
                 filled += 1;
@@ -235,8 +203,7 @@ pub fn carve_free_space_limited(
             report.clusters_scanned += filled as u64;
             report.bytes_scanned += filled as u64 * cluster_size as u64;
 
-            // Позиция продолжения сканирования: растёт вперёд, если файл
-            // дочитывался за границей пачки (его кластеры уже прочитаны).
+            // Позиция продолжения сканирования: растёт вперёд, если файл дочитывался за границей пачки.
             let mut resume = pos + filled as u32;
 
             // Поиск сигнатур на границах кластеров внутри пачки.
@@ -254,9 +221,7 @@ pub fn carve_free_space_limited(
                 let (mut length, mut truncated) = measure(data, i, kind, avail);
 
                 if truncated {
-                    // Файл пересек границу пачки: дочитываем свободные
-                    // кластеры, пока структура файла не покажет конец
-                    // (P3-3) или пока не упрёмся в лимит/конец цепочки.
+                    // Файл пересек границу пачки — дочитываем свободные кластеры, пока структура файла не покажет конец.
                     let head_end = (i + length).min(data.len());
                     let head = &data[i..head_end];
                     let mut file = head.to_vec();
@@ -266,7 +231,7 @@ pub fn carve_free_space_limited(
                     loop {
                         if file.len() >= file_limit
                             || report.bytes_scanned >= max_scan_bytes
-                            // P1-8: дочитывание не выходит за край кучи.
+                            // Дочитывание не выходит за край кучи.
                             || u64::from(ext) > last_cluster
                             || !volume.bitmap.is_free(ext)
                         {
@@ -285,8 +250,7 @@ pub fn carve_free_space_limited(
                         report.bytes_scanned += cluster_size as u64;
                         file.extend_from_slice(&cbuf);
 
-                        // Поиск конца идёт только по новым байтам
-                        // (с перекрытием маркера) — без пересмотра файла.
+                        // Поиск конца идёт только по новым байтам с перекрытием маркера.
                         if let Some(end) = find_tail_end(&file, kind, &mut state) {
                             length = end;
                             truncated = false;
@@ -297,13 +261,11 @@ pub fn carve_free_space_limited(
                     if truncated {
                         length = file.len();
                     }
-                    // Дочитанные кластеры уже проверены — сканирование
-                    // продолжается после найденного файла.
+                    // Дочитанные кластеры уже проверены — сканирование продолжается после найденного файла.
                     resume = start_cluster + length.div_ceil(cluster_size) as u32;
                 }
 
-                // Имя с расширением по содержимому: ZIP может оказаться
-                // OOXML-контейнером (docx/xlsx) — P3-3.
+                // Имя с расширением по содержимому: ZIP может оказаться OOXML-контейнером.
                 let body_end = i.saturating_add(length).min(data.len());
                 report.files.push(CarvedFile {
                     kind,
@@ -328,8 +290,7 @@ pub fn carve_free_space_limited(
                 progress(report.clusters_scanned, total_free);
             }
 
-            // Лимит проверенного объёма: карвинг не должен читать весь
-            // свободный том; остановка фиксируется в отчёте.
+            // Достигнут лимит проверенного объёма — остановка фиксируется в отчёте.
             if report.bytes_scanned >= max_scan_bytes {
                 report.scan_limit_reached = true;
                 break 'runs;
@@ -343,22 +304,7 @@ pub fn carve_free_space_limited(
     Ok(report)
 }
 
-/// Определить длину файла по его структуре (P3-3).
-///
-/// Возвращает `(длина_в_байтах, обрезан_ли)`. Каждый формат разбирается
-/// по своей структуре:
-/// * JPEG — по маркерам: сегменты с полем длины пропускаются целиком,
-///   поэтому вложенный JPEG (миниатюра в EXIF/APP1) не обрывает файл;
-/// * PDF — по трейлеру `startxref … %%EOF`: обычный `%%EOF` внутри
-///   потока данных — не конец файла;
-/// * ZIP — по EOCD, чья central directory указывает внутрь архива:
-///   ложный `PK\x05\x06` внутри данных отбрасывается;
-/// * PNG — по маркеру IEND (как раньше).
-///
-/// Если в доступных байтах конец не виден (структура ещё не разобрана
-/// до конца), файл помечается обрезанным — его дочитывает вызывающий
-/// код ([`find_tail_end`]). Для JPEG с битой длиной сегмента остаётся
-/// прежний поиск первого маркера конца ([`naive_end`]).
+/// Определяет длину файла по структуре формата и возвращает `(длина, обрезан_ли)`.
 fn measure(data: &[u8], start: usize, kind: CarveKind, available: usize) -> (usize, bool) {
     let end_limit = (start + available).min(data.len());
     if start >= end_limit {
@@ -371,14 +317,12 @@ fn measure(data: &[u8], start: usize, kind: CarveKind, available: usize) -> (usi
             JpegEnd::NeedMore(_) => (body.len(), true),
             JpegEnd::Broken => naive_end(body, kind),
         },
-        // Без трейлера файл продолжается: голый `%%EOF` в потоке данных
-        // не является концом, а дочитывание решит, где настоящий трейлер.
+        // Без трейлера файл продолжается: голый `%%EOF` в данных — не конец.
         CarveKind::Pdf => match pdf_trailer_end(body, 0).0 {
             Some(end) => (end, false),
             None => (body.len(), true),
         },
-        // Ложный EOCD без валидной central directory — не конец: конец
-        // либо в следующих байтах, либо файла обрезан.
+        // Ложный EOCD без валидной central directory — не конец.
         CarveKind::Zip => match zip_eocd_end(body, 0).0 {
             Some(end) => (end, false),
             None => (body.len(), true),
@@ -387,9 +331,7 @@ fn measure(data: &[u8], start: usize, kind: CarveKind, available: usize) -> (usi
     }
 }
 
-/// Прежнее поведение: первое вхождение маркера конца в данных,
-/// начинающихся с сигнатуры файла. Основной путь для PNG и фоллбэк для
-/// JPEG с битой структурой сегментов.
+/// Ищет первое вхождение маркера конца в данных, начинающихся с сигнатуры файла.
 fn naive_end(body: &[u8], kind: CarveKind) -> (usize, bool) {
     let marker = kind.end_marker();
     let from = kind.signature().len().min(body.len());
@@ -405,23 +347,13 @@ fn naive_end(body: &[u8], kind: CarveKind) -> (usize, bool) {
 enum JpegEnd {
     /// EOI найден: позиция ПОСЛЕ `FF D9`.
     Eoi(usize),
-    /// Данные кончились: `usize` — позиция, с которой продолжить обход
-    /// после дочитывания (незавершённый маркер или поиск `FF` в потоке).
+    /// Данные кончились: `usize` — позиция возобновления обхода после дочитывания.
     NeedMore(usize),
     /// Битая структура (длина сегмента меньше 2) — обход невозможен.
     Broken,
 }
 
-/// Структурный обход JPEG (P3-3): маркеры с полем длины пропускаются
-/// целиком, поэтому `FF D9` внутри сегмента (вложенная миниатюра в
-/// APP1/EXIF) не считается концом файла. Данные после SOS ищут EOI:
-/// `FF 00` — стаффинг, `FF D0..D7` — повторы кадра, любые другие маркеры
-/// разбираются как сегменты.
-///
-/// `start` — позиция после SOI (2) либо точка возобновления при
-/// дочитывании файла за границей пачки: обход всегда детерминирован,
-/// одни и те же байты дают одинаковый результат, поэтому повторный вызов
-/// с [`JpegEnd::NeedMore`] позиции обрабатывает только новые байты.
+/// Структурно обходит JPEG, пропуская сегменты по полю длины, и ищет настоящий EOI.
 fn jpeg_walk(body: &[u8], start: usize) -> JpegEnd {
     let mut pos = start;
     loop {
@@ -460,21 +392,7 @@ fn jpeg_walk(body: &[u8], start: usize) -> JpegEnd {
     }
 }
 
-/// Трейлер `startxref … %%EOF` в PDF (P3-3).
-///
-/// Возвращает `(конец_файла, новая_позиция_водяного_знака)`. Обход —
-/// линейный по `%%EOF`, начиная с `scanned - 4` (перекрытие на длину
-/// маркера): позиции до `scanned` уже проверены, а валидность трейлера
-/// зависит только от байтов СЛЕВА от `%%EOF`, поэтому повторная проверка
-/// не нужна.
-///
-/// «Голые» `%%EOF` (данные потока) отбрасываются. Из нескольких
-/// трейлеров берётся последний: инкрементальные обновления PDF
-/// дописывают трейлер в конец файла. Если между трейлерами появился
-/// заголовок `%PDF` — следующий трейлер принадлежит уже другому файлу
-/// (соседнему в свободном пространстве) и конец остаётся прежним.
-///
-/// `None` — трейлеров нет: файл ещё не виден целиком или обрезан.
+/// Ищет трейлер `startxref … %%EOF` в PDF: возвращает конец файла и новую позицию водяного знака.
 fn pdf_trailer_end(body: &[u8], scanned: usize) -> (Option<usize>, usize) {
     let mut last: Option<usize> = None;
     let mut i = scanned.saturating_sub(4); // перекрытие: %%EOF длиной 5
@@ -494,11 +412,6 @@ fn pdf_trailer_end(body: &[u8], scanned: usize) -> (Option<usize>, usize) {
 }
 
 /// Перед `%%EOF` на позиции `eof` — `startxref`, число и пробелы.
-///
-/// Возврат ограничен 512 байтами: у валидного трейлера между
-/// `startxref` и `%%EOF` не бывает большого расстояния, а неограниченный
-/// просмотр назад позволил бы файлу из пробелов занимать линейное время
-/// на каждое вхождение `%%EOF`.
 fn pdf_trailer_before(body: &[u8], eof: usize) -> bool {
     let min = eof.saturating_sub(512);
     let mut i = eof;
@@ -518,17 +431,7 @@ fn pdf_trailer_before(body: &[u8], eof: usize) -> bool {
     i >= 9 && &body[i - 9..i] == b"startxref"
 }
 
-/// Конец ZIP по EOCD (P3-3).
-///
-/// Возвращает `(конец_файла, новая_позиция_водяного_знака)`. Ищется
-/// линейно по сигнатуре `PK\x05\x06`, начиная с `scanned - 3` (перекрытие
-/// на длину маркера). Настоящий EOCD определяется по central directory:
-/// `cd_offset + cd_size == eocd` и сигнатура `PK\x01\x02` на смещении
-/// `cd_offset` — ложный `PK\x05\x06` внутри данных отбрасывается.
-///
-/// Если запись EOCD ещё не дочитана (меньше 22 байтов или не виден
-/// комментарий), возвращается водяной знак на позицию кандидата: проверка
-/// повторится после дочитывания. `None` — EOCD нет в проверенных байтах.
+/// Находит конец ZIP по EOCD: возвращает конец файла и новую позицию водяного знака.
 fn zip_eocd_end(body: &[u8], scanned: usize) -> (Option<usize>, usize) {
     let mut i = scanned.saturating_sub(3); // перекрытие: сигнатура длиной 4
     while i + 4 <= body.len() {
@@ -552,9 +455,7 @@ fn zip_eocd_end(body: &[u8], scanned: usize) -> (Option<usize>, usize) {
     (None, body.len())
 }
 
-/// Проверка EOCD: central directory заканчивается там, где начинается
-/// EOCD, и содержит свою сигнатуру. Ложный `PK\x05\x06` внутри данных
-/// совпасть с обоими условиями практически не может.
+/// Проверяет, что central directory заканчивается на EOCD и содержит свою сигнатуру.
 fn eocd_is_valid(body: &[u8], eocd: usize) -> bool {
     let Some(fields) = body.get(eocd + 12..eocd + 20) else {
         return false;
@@ -569,12 +470,7 @@ fn eocd_is_valid(body: &[u8], eocd: usize) -> bool {
     body.get(start..start + 4) == Some(&[0x50, 0x4B, 0x01, 0x02][..])
 }
 
-/// Расширение ZIP-архива по именам записей (P3-3).
-///
-/// Сначала разбираются локальные заголовки (`PK\x03\x04`): первый
-/// компонент пути (`word/`, `xl/`) отличает OOXML-документы. Если заголовки
-/// разобрать не удалось (флаг data descriptor, повреждение) — ищутся
-/// уникальные пути главных частей документа.
+/// Определяет расширение ZIP-архива по именам записей.
 fn zip_extension(body: &[u8]) -> &'static str {
     let mut pos = 0usize;
     // Следующий заголовок всегда минимум через 30 байт — обход конечен.
@@ -593,9 +489,7 @@ fn zip_extension(body: &[u8]) -> &'static str {
     "zip"
 }
 
-/// Имя записи из локального заголовка ZIP на позиции `pos` и позиция
-/// следующего заголовка. `None` — заголовок не разобрался (конец данных
-/// или не `PK\x03\x04`).
+/// Имя записи из локального заголовка ZIP на позиции `pos` и позиция следующего заголовка.
 fn zip_local_entry_name(body: &[u8], pos: usize) -> Option<(&str, usize)> {
     let name_start = pos.checked_add(30)?;
     let header = body.get(pos..name_start)?;
@@ -607,8 +501,7 @@ fn zip_local_entry_name(body: &[u8], pos: usize) -> Option<(&str, usize)> {
     let name_len = usize::from(u16::from_le_bytes([header[26], header[27]]));
     let extra_len = usize::from(u16::from_le_bytes([header[28], header[29]]));
     let name = std::str::from_utf8(body.get(name_start..name_start + name_len)?).ok()?;
-    // Флаг bit3 (data descriptor): размеры в локальном заголовке нулевые,
-    // настоящий размер даёт central directory — обход останавливается.
+    // Флаг bit3 (data descriptor): размеры нулевые, обход останавливается.
     let data_len = if flags & 0x0008 != 0 { 0 } else { comp_size };
     Some((name, name_start + name_len + extra_len + data_len))
 }
@@ -624,25 +517,16 @@ fn ooxml_extension(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Инкрементальное состояние поиска конца файла при дочитывании (P3-3).
-///
-/// Дочитывание добавляет к буферу файла по одному кластеру, поэтому
-/// поиск конца не должен пересматривать весь буфер на каждой итерации:
-/// состояние запоминает, что уже проверено.
+/// Инкрементальное состояние поиска конца файла при дочитывании.
 #[derive(Debug, Clone, Copy)]
 enum TailState {
-    /// JPEG: позиция, с которой продолжается структурный обход маркеров
-    /// (см. [`jpeg_walk`]).
+    /// JPEG: позиция, с которой продолжается структурный обход маркеров.
     Walk(usize),
-    /// Позиция, до которой проверены позиции маркера конца: следующая
-    /// проверка начинается с перекрытием на длину маркера.
+    /// Позиция, до которой проверены позиции маркера конца.
     Scanned(usize),
 }
 
-/// Состояние поиска для файла, обрезанного на границе пачки.
-///
-/// `head` — уже прочитанная часть файла (результат [`measure`] с
-/// `truncated == true`), по нему вычисляется, с чего продолжать.
+/// Состояние поиска для файла, обрезанного на границе пачки: вычисляется по `head`.
 fn tail_state(head: &[u8], kind: CarveKind) -> TailState {
     match kind {
         CarveKind::Jpeg => match jpeg_walk(head, 2) {
@@ -652,22 +536,17 @@ fn tail_state(head: &[u8], kind: CarveKind) -> TailState {
             // Битая структура: measure уже искал EOI по всему head.
             JpegEnd::Broken => TailState::Scanned(head.len()),
         },
-        // Ложный EOCD без валидной central directory мог остаться
-        // недочитанным — водяной знак возвращает его позицию.
+        // Ложный EOCD мог остаться недочитанным — водяной знак возвращает его позицию.
         CarveKind::Zip => {
             let (_, next) = zip_eocd_end(head, 0);
             TailState::Scanned(next)
         }
-        // PDF и PNG: все позиции маркеров в head уже проверены
-        // (валидность трейлера зависит только от байтов слева).
+        // PDF и PNG: все позиции маркеров в head уже проверены.
         _ => TailState::Scanned(head.len()),
     }
 }
 
-/// Поиск конца файла в накопленных байтах при дочитывании (P3-3).
-///
-/// Работает только с новыми байтами (плюс перекрытие на длину маркера),
-/// обновляя `state`; `None` — конец ещё не виден, файл продолжается.
+/// Ищет конец файла в накопленных байтах при дочитывании, обновляя `state`.
 fn find_tail_end(file: &[u8], kind: CarveKind, state: &mut TailState) -> Option<usize> {
     // JPEG в режиме структурного обхода (см. tail_state).
     if kind == CarveKind::Jpeg {
@@ -678,8 +557,7 @@ fn find_tail_end(file: &[u8], kind: CarveKind, state: &mut TailState) -> Option<
                     *resume = next;
                     None
                 }
-                // Битая длина сегмента: обход дальше невозможен, конец ищется
-                // наивно по первому EOI — включая уже прочитанные байты.
+                // Битая длина сегмента — конец ищется наивно по первому EOI.
                 JpegEnd::Broken => {
                     *state = TailState::Scanned(0);
                     None
@@ -758,9 +636,7 @@ mod tests {
 
     #[test]
     fn measures_length_up_to_end_marker() {
-        // JPEG: сигнатура + валидный сегмент APP0 (длина 16, включая
-        // поле длины) + EOI. Раньше здесь стояла длина 0x1122 — битая
-        // структура, которую структурный обход не может разобрать.
+        // JPEG: сигнатура + валидный сегмент APP0 (длина 16) + EOI.
         let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
         jpeg.extend_from_slice(b"JFIF\0\0\0\0"); // payload 1: 8 байт
         jpeg.extend_from_slice(&[0x00; 6]); // payload 2: 8 + 6 = 14
@@ -785,9 +661,7 @@ mod tests {
         assert_eq!(find_subslice(b"abc", b""), None);
     }
 
-    /// P3-3: JPEG разбирается по структуре маркеров — вложенный JPEG
-    /// (миниатюра в APP1/EXIF) со своим `FF D9` внутри сегмента не
-    /// обрывает файл раньше настоящего EOI.
+    /// Вложенный JPEG в APP1/EXIF не обрывает файл раньше настоящего EOI.
     #[test]
     fn jpeg_walk_skips_embedded_thumbnail() {
         let mut jpeg = vec![0xFF, 0xD8]; // SOI
@@ -810,8 +684,7 @@ mod tests {
         );
     }
 
-    /// P3-3: PDF заканчивается по трейлеру `startxref … %%EOF` — `%%EOF`
-    /// внутри потока данных не является концом файла.
+    /// PDF заканчивается по трейлеру `startxref … %%EOF`, а не по голому `%%EOF`.
     #[test]
     fn pdf_ends_at_startxref_trailer_not_plain_eof() {
         let mut pdf = b"%PDF-1.7\n".to_vec();
@@ -827,9 +700,7 @@ mod tests {
         );
     }
 
-    /// P3-3: конец ZIP определяется по EOCD, который указывает на свою
-    /// central directory — ложный `PK\x05\x06` внутри данных не обрывает
-    /// архив.
+    /// Ложный `PK\x05\x06` внутри данных не обрывает архив.
     #[test]
     fn zip_ends_at_eocd_pointing_to_central_directory() {
         // Stored-данные записи содержат ложный EOCD.

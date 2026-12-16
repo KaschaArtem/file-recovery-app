@@ -54,7 +54,7 @@ fn run(path: String, kind: DeviceKind, carve: bool, tx: &Sender<ScanMsg>) {
     // 3. Обход каталогов с отчётом о прогрессе.
     let mut last_sent = std::time::Instant::now();
     let mut progress_cb = |p: ScanProgress| {
-        // Ограничиваем частоту сообщений, чтобы не забивать канал.
+        // Ограничиваем частоту сообщений.
         if last_sent.elapsed() >= std::time::Duration::from_millis(80) {
             last_sent = std::time::Instant::now();
             let stage = format!(
@@ -75,7 +75,7 @@ fn run(path: String, kind: DeviceKind, carve: bool, tx: &Sender<ScanMsg>) {
         }
     };
 
-    // 4. Raw Carving: поиск JPEG/PNG/PDF/ZIP в свободном пространстве.
+    // 4. Карвинг: поиск сигнатур файлов в свободном пространстве.
     if carve {
         let _ = tx.send(ScanMsg::Progress(
             ScanProgress::default(),
@@ -100,8 +100,7 @@ fn run(path: String, kind: DeviceKind, carve: bool, tx: &Sender<ScanMsg>) {
             }
             Ok(_) => {}
             Err(e) => {
-                // Карвинг — вспомогательная функция: его ошибка не должна
-                // отменять уже построенное дерево каталогов.
+                // Ошибка карвинга не отменяет построенное дерево каталогов.
                 let _ = tx.send(ScanMsg::Progress(
                     ScanProgress::default(),
                     format!("Carving skipped: {e}"),

@@ -1,8 +1,4 @@
 //! Перечисление доступных носителей и проверка сигнатуры exFAT.
-//!
-//! Этап 1: получить список логических томов (`\\.\X:`) и физических дисков
-//! (`\\.\PhysicalDriveN`), прочитать сектор 0 (VBR) и определить, является ли
-//! раздел exFAT по сигнатуре `"EXFAT   "` (смещение `0x03`, 8 байт).
 
 use std::collections::{HashMap, HashSet};
 
@@ -37,7 +33,7 @@ impl std::fmt::Display for DeviceKind {
 pub struct DetectedDevice {
     pub path: String,
     pub kind: DeviceKind,
-    /// Метка тома / краткое описание (заполняется, если VBR разобран).
+    /// Метка тома, если VBR разобран.
     pub label: Option<String>,
     /// Общий размер в байтах (0 — неизвестно).
     pub total_size: u64,
@@ -55,11 +51,7 @@ pub struct DeviceCandidate {
     pub kind: DeviceKind,
 }
 
-/// Перечислить кандидатов: логические тома `C:`…`Z:` и физические диски
-/// `PhysicalDrive0`…`PhysicalDrive15`.
-///
-/// Устройства, которые не удалось открыть (нет прав, снимок и т.п.),
-/// просто не попадают в список — проверка происходит при открытии.
+/// Перечислить кандидатов: логические тома `C:`…`Z:` и физические диски `PhysicalDrive0`…`PhysicalDrive15`.
 pub fn enumerate_candidates() -> Vec<DeviceCandidate> {
     let mut out = Vec::new();
 
@@ -106,12 +98,6 @@ pub fn open_image(path: &str) -> IoResult<Box<dyn BlockDevice>> {
 }
 
 /// Прочитать сектор 0 и определить, является ли носитель exFAT.
-///
-/// Поддерживает и «superfloppy» (VBR в секторе 0), и диск с таблицей разделов
-/// MBR — тогда VBR ищется в первом секторе каждого раздела. Поиск VBR — та же
-/// логика, что у [`crate::volume::Volume::open`] (P0-6): кандидат — сектор 0
-/// (даже обнулённый) и разделы MBR, для каждого пробуются размеры сектора
-/// 512 и 4096, основной Region, затем Backup (`base + 12`).
 pub fn probe(
     device: &mut Box<dyn BlockDevice>,
     path: String,
@@ -135,7 +121,7 @@ pub fn probe(
         return Ok(detected);
     }
 
-    // Разделы GPT (P3-2): на GPT-диске MBR содержит только protective-запись.
+    // Разделы GPT: на GPT-диске MBR содержит только protective-запись.
     let gpt = crate::gpt::load(device.as_mut());
     for base in crate::mbr::volume_candidates(&sector0, gpt.as_ref()) {
         let boot_sector = match find_boot(device.as_mut(), base) {
@@ -153,8 +139,7 @@ pub fn probe(
         detected.sector_size = boot_sector.bytes_per_sector();
         detected.cluster_size = boot_sector.cluster_size();
         detected.serial_number = boot_sector.volume_serial_number;
-        // Метка тома хранится в записи 0x83 корневого каталога, а не в VBR —
-        // она будет подтянута при разборе каталогов (см. `vfs`).
+        // Метка тома подтянется при разборе каталогов.
         detected.label = None;
         detected.is_exfat = true;
         return Ok(detected);
@@ -163,20 +148,14 @@ pub fn probe(
     Ok(detected)
 }
 
-/// Полное сканирование системы: список кандидатов + определение exFAT.
-///
-/// Результат очищается от дубликатов одного носителя: логический том и его
-/// физический диск описываются одной и той же флешкой, поэтому в списке
-/// остаётся только одна запись (см. [`dedup_devices`]).
+/// Полное сканирование системы: список кандидатов с дедупликацией дубликатов.
 pub fn scan_system() -> Vec<DetectedDevice> {
     let mut devices: Vec<DetectedDevice> = enumerate_candidates()
         .iter()
         .filter_map(|candidate| detect(candidate).ok())
         .collect();
 
-    // Связь «том → физический диск» одним IOCTL на том; при отказе запроса
-    // (нет прав, нестандартный том) карта остаётся пустой и дедупликация
-    // просто не применяется — список остаётся прежним.
+    // Связь «том → физический диск» одним IOCTL на том.
     let volume_disks: HashMap<String, Vec<u32>> = devices
         .iter()
         .filter(|d| d.kind == DeviceKind::LogicalVolume)
@@ -194,18 +173,6 @@ pub(crate) fn physical_drive_number(path: &str) -> Option<u32> {
 }
 
 /// Убрать дубликаты «логический том ↔ физический диск» одного носителя.
-///
-/// `volume_disks` — пути логических томов и номера их физических дисков
-/// (см. [`volume_disk_numbers`]); тома, отсутствующие в карте, не трогаются.
-///
-/// Правила:
-/// * если физический диск тома присутствует в списке, то скрывается **том** —
-///   показываем диск целиком, он вместимее и не зависит от привязки букв;
-/// * исключение: том exFAT на диске, который сам не распознан как exFAT
-///   (например, GPT с защитным MBR) — остаётся **том**, а диск скрывается,
-///   иначе пользователь не увидит работающий exFAT-носитель;
-/// * том, не являющийся exFAT, скрывается всегда, даже если диск тоже не
-///   распознан: битая/чужая запись нам не интересна.
 fn dedup_devices(devices: &mut Vec<DetectedDevice>, volume_disks: &HashMap<String, Vec<u32>>) {
     // Индекс физического диска по его номеру.
     let physical: HashMap<u32, usize> = devices

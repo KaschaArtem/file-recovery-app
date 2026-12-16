@@ -1,12 +1,4 @@
 //! Конструктор синтетических exFAT-образов для тестов и отладки.
-//!
-//! Полностью соответствует спецификации Microsoft exFAT (VBR, Main/Backup Boot
-//! Regions, контрольная сумма, FAT, Allocation Bitmap, Up-case Table, корневой
-//! каталог), поэтому позволяет проверять парсер без реальных носителей и без
-//! прав администратора.
-//!
-//! Модуль входит в библиотеку только как вспомогательный инструмент для
-//! тестов/демонстрации; в продакшен-коде восстановления он не используется.
 
 /// Размер сектора тестового образа.
 pub const SECTOR_SIZE: usize = 512;
@@ -27,19 +19,13 @@ pub struct Layout {
     pub root_cluster: u32,
     pub volume_serial: u32,
     pub volume_label: String,
-    /// Первый сектор тома на диске: `0` — «superfloppy» (без таблицы
-    /// разделов), иначе — LBA раздела в MBR (как у настоящей флешки).
+    /// Первый сектор тома на диске; 0 — superfloppy без таблицы разделов.
     pub partition_lba: u32,
 }
 
 impl Default for Layout {
     fn default() -> Self {
-        // Раскладка (в секторах, от начала раздела):
-        //   0..12   Main Boot Region (VBR + 9 Extended + OEM + Checksum)
-        //   12..24  Backup Boot Region
-        //   24..27  FAT (3 сектора = 1536 байт = 384 записи)
-        //   27..    Кластерная куча (256 кластеров по 8 секторов)
-        // Диск разделён: сектор 0 — MBR, раздел начинается с LBA 2048.
+        // Раскладка тома в секторах от начала раздела.
         Layout {
             cluster_count: 256,
             fat_offset: 24,
@@ -96,8 +82,7 @@ impl Layout {
         }
         // Сектор 10 (OEM Parameters) остаётся нулевым — OEM-параметров нет.
 
-        // 3. Сектор 11 — контрольная сумма Boot Region: по спецификации она
-        //    повторяется на весь сектор (128 копий по 4 байта).
+        // 3. Сектор 11 — контрольная сумма Boot Region, повторённая на весь сектор.
         let checksum = boot_checksum(&img[base..base + 11 * SECTOR_SIZE]);
         let csum_start = base + 11 * SECTOR_SIZE;
         for word in img[csum_start..csum_start + SECTOR_SIZE].as_chunks_mut::<4>().0 {
@@ -128,9 +113,7 @@ impl Layout {
             12, // потерявшаяся цепочка (кандидат в $LostFiles)
             17, // deep1.txt (данные в каталоге multi)
             18, // deep2.txt
-            // Кластеры 15 и 16 (каталог multi, NoFatChain) намеренно
-            // остаются с НУЛЕВЫМИ FAT-записями: их содержимое читается
-            // только последовательно (см. P0-3).
+            // Кластеры 15 и 16 (каталог multi, NoFatChain) остаются с нулевыми FAT-записями.
         ] {
             let idx = cluster as usize * 4;
             if idx + 4 <= fat.len() {
@@ -143,22 +126,12 @@ impl Layout {
             fat[idx10..idx10 + 4].copy_from_slice(&11u32.to_le_bytes());
         }
 
-        // 6. Allocation Bitmap (кластер 2). По спецификации бит N карты
-        //    соответствует кластеру N + 2 (кластеры 0 и 1 зарезервированы
-        //    и картой не покрываются) — так же читает Linux
-        //    (CLUSTER_TO_BITMAP_ENT = clu - 2).
-        //    Заняты: 2 (bitmap), 3 (upcase), 4 (root), 5 (hello.txt),
-        //            7 (docs), 8 (report.txt), 9 (gone.txt — данные затёрты),
-        //            10 (partial.bin), 15..18 (каталог multi + deep1/deep2).
-        //    Свободны: 6 (deleted.docx), 11 (хвост partial), 12 (orphan),
-        //              13, 14 (кандидаты Raw Carving).
+        // 6. Allocation Bitmap (кластер 2): бит N соответствует кластеру N + 2.
         if let Some(off) = self.cluster_offset(self.bitmap_cluster) {
             let off = off as usize;
-            // Бит (кластер - 2): кластеры 2..9 → биты 0..7 (байт 0),
-            // свободен только кластер 6 → бит 4 = 0.
+            // Кластеры 2..9 — биты 0..7 первого байта.
             img[off] = 0b1110_1111; // кластеры 2..9:   свободен только 6
-            // Кластеры 10..17: заняты 10, 15, 16, 17 (байты 1: биты 0,5,6,7);
-            // свободны 11 (хвост partial), 12 (orphan), 13, 14 (carving).
+            // Кластеры 10..17: заняты 10, 15, 16, 17, остальные свободны.
             img[off + 1] = 0b1110_0001;
             // Кластер 18 (данные deep2.txt) — бит 0 второго байта.
             img[off + 2] = 0b0000_0001;
@@ -173,8 +146,7 @@ impl Layout {
             );
         }
 
-        // 8. Корневой каталог (кластер 4), каталог docs (кластер 7) и
-        //    NoFatChain-каталог multi (кластеры 15..16).
+        // 8. Корневой каталог, каталог docs и NoFatChain-каталог multi.
         if let Some(off) = self.cluster_offset(self.root_cluster) {
             let entries = self.build_root_entries();
             let off = off as usize;
@@ -245,10 +217,6 @@ impl Layout {
     }
 
     /// Main Boot Record: сектор 0 диска с одной записью раздела.
-    ///
-    /// Так размечены настоящие флешки — раздел типа `0x07` (exFAT/NTFS)
-    /// начинается с [`Self::partition_lba`]. CHS-поля заполняются заглушкой
-    /// `0xFE 0xFF 0xFF` (LBA вне старой CHS-геометрии), ОС используют LBA.
     fn build_mbr(&self) -> [u8; SECTOR_SIZE] {
         let mut mbr = [0u8; SECTOR_SIZE];
         let start = self.partition_lba;
@@ -268,24 +236,7 @@ impl Layout {
         mbr
     }
 
-    /// Записи корневого каталога: метка тома, битовая карта, up-case, файлы.
-    ///
-    /// Структура тестового дерева:
-    /// ```text
-    /// / (root, кластер 4)
-    /// ├── hello.txt        (активный, кластер 5, NoFatChain)
-    /// ├── docs/            (каталог, кластер 7)
-    /// │   └── report.txt   (активный, кластер 8)
-    /// ├── multi/           (NoFatChain-каталог, кластеры 15..16, FAT нулевой)
-    /// │   ├── f00..f39.dat, longname_padding_*.dat  (заполнители 1-го кластера)
-    /// │   ├── deep1.txt    (активный, кластер 17 — запись во 2-м кластере)
-    /// │   └── deep2.txt    (активный, кластер 18)
-    /// ├── deleted.docx     (удалённый, кластер 6 — свободен → Intact)
-    /// ├── gone.txt         (удалённый, кластер 9 — занят → Overwritten)
-    /// ├── partial.bin      (удалённый, цепочка 10→11 — частично занят → Partial)
-    /// └── старый🎵.txt     (удалённый, кластер 19 — свободен → Intact;
-    ///                       имя с эмодзи = суррогатная пара UTF-16)
-    /// ```
+    /// Записи корневого каталога: метка тома, битовая карта, up-case и файлы.
     fn build_root_entries(&self) -> Vec<u8> {
         let mut out = Vec::new();
 
@@ -325,9 +276,7 @@ impl Layout {
         // Каталог "docs" (кластер 7, атрибут DIRECTORY).
         out.extend_from_slice(&file_entry_set("docs", 0x10, Some((7u32, CLUSTER_SIZE as u64))));
 
-        // Каталог "multi" (кластеры 15 и 16, NoFatChain): его FAT-записи
-        // намеренно нулевые — содержимое читается только последовательно
-        // (см. P0-3: чтение NoFatChain-каталогов в vfs::walk).
+        // Каталог "multi" (кластеры 15 и 16, NoFatChain) с нулевыми FAT-записями.
         out.extend_from_slice(&file_entry_set(
             "multi",
             0x10,
@@ -351,17 +300,13 @@ impl Layout {
         let mut partial = file_entry_set("partial.bin", 0x20, Some((10u32, CLUSTER_SIZE as u64 * 2)));
         // Снимаем флаг NoFatChain: цепочка хранится в FAT.
         partial[32 + 1] &= !0x02;
-        // Флаг изменился после расчёта контрольной суммы в file_entry_set —
-        // пересчитываем по байтам «до удаления» (биты 0x80 ещё установлены),
-        // иначе набор на диске не сойдётся (P1-16).
+        // Пересчитываем контрольную сумму набора после изменения флага.
         let sum = entry_set_checksum(&partial);
         partial[2..4].copy_from_slice(&sum.to_le_bytes());
         mark_deleted(&mut partial);
         out.extend_from_slice(&partial);
 
-        // Имя с эмодзи: символ вне BMP (U+1F3B5) кодируется суррогатной
-        // парой из двух UTF-16 единиц — имя должно собраться целиком.
-        // Кластер 19 свободен в bitmap → файл восстанавливается (Intact).
+        // Имя с эмодзи (U+1F3B5) кодируется суррогатной парой UTF-16.
         let mut emoji = file_entry_set(
             "старый🎵.txt",
             0x20,
@@ -379,12 +324,6 @@ impl Layout {
     }
 
     /// Содержимое NoFatChain-каталога `multi` (кластеры 15 и 16).
-    ///
-    /// Первый кластер заполнен записями ровно под завязку: 40 наборов с
-    /// коротким именем (3 записи × 32 = 96 байт) и 2 набора с длинным
-    /// именем (4 записи × 32 = 128 байт) — 40 × 96 + 2 × 128 = 4096 байт.
-    /// Записи deep1.txt и deep2.txt лежат в начале второго кластера:
-    /// чтение только первого кластера их не находит.
     pub fn build_multi_entries() -> Vec<u8> {
         let mut out = Vec::new();
         for i in 0..40u8 {
@@ -442,8 +381,7 @@ pub fn file_payloads(_layout: &Layout) -> Vec<(u32, Vec<u8>)> {
         (18, DEEP2_CONTENT.to_vec()),
         // Удалённый файл с эмодзи в имени: кластер 19 свободен в Bitmap.
         (19, EMOJI_CONTENT.to_vec()),
-        // Кластеры 13 и 14 свободны в Bitmap, но содержат сигнатуры форматов —
-        // кандидаты для Raw Carving (этап 6).
+        // Кластеры 13 и 14 свободны и содержат сигнатуры форматов для карвинга.
         (13, fake_jpeg()),
         (14, fake_png()),
     ]
@@ -469,11 +407,7 @@ pub fn fake_png() -> Vec<u8> {
     out
 }
 
-/// Мини-ZIP (stored, без сжатия): локальные заголовки, central directory
-/// и EOCD. CRC-32 записей не заполняется — парсер карвинга его не проверяет.
-///
-/// Используется тестами P3-3: различение OOXML-контейнеров (docx/xlsx)
-/// по именам записей архива.
+/// Мини-ZIP (stored) с локальными заголовками, central directory и EOCD.
 pub fn fake_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut cd = Vec::new();
@@ -534,8 +468,7 @@ pub fn fake_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
-/// Мини-OOXML-контейнер: `[Content_Types].xml` + главная часть документа
-/// (`word/document.xml` для docx, `xl/workbook.xml` для xlsx).
+/// Мини-OOXML-контейнер: `[Content_Types].xml` + главная часть документа.
 pub fn fake_ooxml(main_part: &str) -> Vec<u8> {
     fake_zip(&[
         ("[Content_Types].xml", b"<Types/>"),
@@ -543,11 +476,7 @@ pub fn fake_ooxml(main_part: &str) -> Vec<u8> {
     ])
 }
 
-/// Обернуть raw-образ диска в формат **fixed VHD** (Microsoft VHD Image Format).
-///
-/// Windows нативно монтирует VHD через Проводник (ПКМ → «Смонтировать»)
-/// и показывает его как обычный диск с таблицей разделов; формат raw `.img`
-/// проводником не поддерживается. Файл = данные образа + футер 512 байт.
+/// Обернуть raw-образ диска в формат fixed VHD (данные + футер 512 байт).
 pub fn wrap_vhd(raw: &[u8]) -> Vec<u8> {
     const FOOTER_SIZE: usize = 512;
     let size = raw.len() as u64;
@@ -605,14 +534,7 @@ pub fn wrap_vhd(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Обернуть образ диска в **GPT** (GUID Partition Table): protective MBR
-/// (сектор 0), заголовок GPT (сектор 1) и таблица записей (секторы 2..34)
-/// с одним разделом Microsoft Basic Data, начинающимся с `partition_lba`.
-///
-/// Тестовая заготовка P3-2: на таком диске MBR не содержит записей типа
-/// exFAT — том находится только через LBA из GPT. Требования к образу:
-/// `partition_lba >= 34` (таблица из 128 записей по 128 байт занимает
-/// секторы 2..33) и `partition_lba` не за концом образа.
+/// Обернуть образ диска в GPT: protective MBR, заголовок и таблица записей.
 pub fn wrap_gpt(image: &mut [u8], partition_lba: u32) {
     const ENTRY_COUNT: usize = 128;
     const ENTRY_SIZE: usize = 128;
@@ -629,8 +551,7 @@ pub fn wrap_gpt(image: &mut [u8], partition_lba: u32) {
     mbr[511] = 0xAA;
     image[..SECTOR_SIZE].copy_from_slice(&mbr);
 
-    // Таблица записей в секторах 2..33: запись 0 — Basic Data с разделом
-    // на partition_lba, остальные свободны (нулевой тип).
+    // Таблица записей в секторах 2..33: запись 0 — Basic Data, остальные свободны.
     let entries_start = ENTRIES_LBA * SECTOR_SIZE;
     let entries_len = ENTRY_COUNT * ENTRY_SIZE;
     image[entries_start..entries_start + entries_len].fill(0);
@@ -674,18 +595,13 @@ fn fnv1a(data: &[u8], seed: u64) -> u64 {
     hash
 }
 
-/// Собрать набор записей каталога для одного файла:
-/// File Entry (0x85) + Stream Extension (0xC0) + File Name Entry (0xC1).
+/// Собрать набор записей каталога: File Entry (0x85) + Stream Extension (0xC0) + File Name Entry (0xC1).
 pub fn file_entry_set(name: &str, attributes: u16, content: Option<(u32, u64)>) -> Vec<u8> {
     let name_utf16: Vec<u16> = name.encode_utf16().collect();
     let name_len = name_utf16.len().min(255) as u8;
     let name_entries = name_len.div_ceil(15) as usize;
 
-    // Первичная запись File (0x85). SecondaryCount считает ТОЛЬКО вторичные
-    // записи (Stream + Name) — сама File первичная. Раньше здесь был лишний
-    // +1: драйвер брал набор из `SecondaryCount + 1` записей, в него
-    // попадала первичная запись следующего файла, валидация типа падала и
-    // Windows/отображал смонтированный том как полностью пустой.
+    // Первичная запись File (0x85), SecondaryCount считает только вторичные записи.
     let mut file = [0u8; 32];
     file[0] = 0x85;
     file[1] = (1 + name_entries) as u8; // SecondaryCount
@@ -696,16 +612,13 @@ pub fn file_entry_set(name: &str, attributes: u16, content: Option<(u32, u64)>) 
     stream[0] = 0xC0;
     stream[1] = 0x01; // GeneralSecondaryFlags: AllocationPossible
     stream[3] = name_len;
-    // NameHash @4: контрольная сумма UTF-16LE-байтов имени в верхнем
-    // регистре. Драйвер сравнивает его ДО сравнения имён при поиске файла
-    // по пути — без него файл на смонтированном томе не открывается.
+    // NameHash @4: контрольная сумма UTF-16LE-байтов имени в верхнем регистре.
     stream[4..6].copy_from_slice(&name_hash(name).to_le_bytes());
     let (first_cluster, data_length) = content.unwrap_or((0, 0));
     if content.is_some() {
         stream[1] |= 0x02; // NoFatChain: данные лежат последовательно
     }
-    // Смещения по спецификации exFAT: ValidDataLength @8 (u64),
-    // FirstCluster @20 (u32), DataLength @24 (u64).
+    // Смещения по спецификации exFAT: ValidDataLength @8, FirstCluster @20, DataLength @24.
     stream[8..16].copy_from_slice(&data_length.to_le_bytes());
     stream[20..24].copy_from_slice(&first_cluster.to_le_bytes());
     stream[24..32].copy_from_slice(&data_length.to_le_bytes());
@@ -721,8 +634,7 @@ pub fn file_entry_set(name: &str, attributes: u16, content: Option<(u32, u64)>) 
         names.extend_from_slice(&entry);
     }
 
-    // Checksum набора записей (File + Stream + Name), байты 2..4 File Entry
-    // пропускаются (в них сам checksum).
+    // Checksum набора записей; байты 2..4 File Entry пропускаются.
     let mut set = Vec::new();
     set.extend_from_slice(&file);
     set.extend_from_slice(&stream);
@@ -735,14 +647,7 @@ pub fn file_entry_set(name: &str, attributes: u16, content: Option<(u32, u64)>) 
     set
 }
 
-/// Удалённый вариант набора записей: старший бит типа сброшен
-/// (0x85 -> 0x05, 0xC0 -> 0x40, 0xC1 -> 0x41).
-///
-/// Контрольная сумма при этом НЕ пересчитывается: Windows при удалении
-/// файла сбрасывает бит, не трогая EntrySetChecksum — проверено на дампе
-/// реального тома (4 из 4 удалённых наборов сходятся только с возвратом
-/// бита 0x80). Сумма, посчитанная в [`file_entry_set`] до сброса бита,
-/// и есть та, что останется на диске.
+/// Пометить набор удалённым: сбросить старший бит типа каждой записи.
 pub fn mark_deleted(set: &mut [u8]) {
     for entry in set.chunks_mut(32) {
         if let Some(first) = entry.first_mut() {
@@ -764,12 +669,7 @@ pub fn entry_set_checksum(set: &[u8]) -> u16 {
     sum
 }
 
-/// NameHash поля Stream Extension: 16-битная контрольная сумма UTF-16LE
-/// байтов имени **в верхнем регистре**, без пропусков, старт 0.
-///
-/// Ровно так драйверы считают хеш перед сравнением имён (Linux:
-/// `exfat_calc_chksum16(upname, len, 0, CS_DEFAULT)`), поэтому запись
-/// без него не находится по имени на смонтированном томе.
+/// NameHash поля Stream Extension: 16-битная контрольная сумма UTF-16LE-байтов имени в верхнем регистре.
 pub fn name_hash(name: &str) -> u16 {
     let mut sum: u16 = 0;
     for unit in name.encode_utf16().map(upcase_utf16) {
@@ -781,8 +681,7 @@ pub fn name_hash(name: &str) -> u16 {
     sum
 }
 
-/// ASCII-upcase UTF-16-кода — соответствует таблице [`build_upcase_table`]
-/// (a-z → A-Z, остальное без изменений).
+/// ASCII-upcase UTF-16-кода (a-z → A-Z, остальное без изменений).
 fn upcase_utf16(unit: u16) -> u16 {
     if (0x61..=0x7A).contains(&unit) {
         unit - 0x20
@@ -791,17 +690,12 @@ fn upcase_utf16(unit: u16) -> u16 {
     }
 }
 
-/// Контрольная сумма Main Boot Region.
-///
-/// Делегирует в [`crate::boot::boot_checksum`], чтобы генератор образов и
-/// парсер тома гарантированно использовали один и тот же алгоритм.
+/// Контрольная сумма Main Boot Region, делегируется в [`crate::boot::boot_checksum`].
 pub fn boot_checksum(region: &[u8]) -> u32 {
     crate::boot::boot_checksum(region)
 }
 
 /// Таблица регистронезависимого сравнения для ASCII (128 символов).
-///
-/// `table[c] = uppercase(c)` — контрольной суммы в начале таблицы в exFAT нет.
 pub fn build_upcase_table() -> Vec<u16> {
     let mut table: Vec<u16> = (0..128u16).collect();
     for ch in b'a'..=b'z' {
@@ -875,8 +769,7 @@ mod tests {
 
     #[test]
     fn boot_checksum_repeats_across_whole_sector_11() {
-        // Спецификация exFAT: checksum повторяется на весь 11-й сектор
-        // (128 копий по 4 байта) — именно так его проверяет blkid.
+        // Checksum повторяется на весь 11-й сектор (128 копий по 4 байта).
         let layout = Layout::default();
         let img = layout.build();
         let base = layout.partition_lba as usize * SECTOR_SIZE;
@@ -945,8 +838,7 @@ mod tests {
 
     #[test]
     fn stream_entry_follows_spec_layout() {
-        // Раскладка Stream Extension (0xC0): NameHash @4, ValidDataLength @8,
-        // FirstCluster @20, DataLength @24 (спецификация exFAT).
+        // Раскладка Stream Extension (0xC0): NameHash @4, ValidDataLength @8, FirstCluster @20, DataLength @24.
         let set = file_entry_set("photo.jpg", 0x20, Some((42u32, 37_600)));
         let stream = &set[32..64];
 
@@ -960,8 +852,6 @@ mod tests {
     #[test]
     fn secondary_count_counts_only_secondary_entries() {
         // File + Stream + 1 Name = 2 вторичные записи; File — первичная.
-        // Лишний счётчик ломал монтирование: драйвер читал набор
-        // «SecondaryCount + 1» записей и упирался в чужую первичную запись.
         let set = file_entry_set("hello.txt", 0x20, Some((5u32, 13)));
         assert_eq!(set[1], 2, "SecondaryCount = Stream + Name");
         assert_eq!(set.len() / 32 - 1, set[1] as usize);
@@ -975,10 +865,7 @@ mod tests {
 
     #[test]
     fn deleted_set_keeps_checksum_computed_before_bit_clear() {
-        // Windows при удалении сбрасывает старший бит типа записи и НЕ
-        // пересчитывает EntrySetChecksum (дамп тома: 4 из 4 удалённых
-        // наборов сходятся только с возвращённым битом 0x80) — mark_deleted
-        // обязан сохранять исходную сумму, посчитанную до сброса бита.
+        // mark_deleted не должен менять контрольную сумму набора.
         for name in ["deleted.docx", "gone.txt", "partial.bin"] {
             let mut set = file_entry_set(name, 0x20, Some((9u32, 1024)));
             let before = u16::from_le_bytes([set[2], set[3]]);
@@ -998,8 +885,7 @@ mod tests {
                 entry_set_checksum(&restored),
                 "checksum '{name}' должен сходиться с возвратом бита 0x80"
             );
-            // А расчёт «как есть» (по байтам после сброса) — другой:
-            // именно он и не должен совпадать с тем, что лежит на диске.
+            // Расчёт «как есть» (после сброса бита) другой и не совпадает с диском.
             assert_ne!(
                 stored,
                 entry_set_checksum(&set),
@@ -1010,8 +896,7 @@ mod tests {
 
     #[test]
     fn name_hash_pins_spec_vectors() {
-        // Ручной расчёт: 'A' = 0x41, UTF-16LE → байты 41 00.
-        // h = ror(0)+0x41 = 0x0041; h = ror(0x0041)+0x00 = 0x8020.
+        // Ручной расчёт: 'A' = 0x41, UTF-16LE → 41 00, итоговый хеш 0x8020.
         assert_eq!(name_hash("a"), 0x8020);
         // "ab" → байты 41 00 42 00: 0x0041 → 0x8020 → 0x4052 → 0x2029.
         assert_eq!(name_hash("ab"), 0x2029);

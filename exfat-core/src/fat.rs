@@ -1,25 +1,14 @@
-//! FAT (File Allocation Table) — таблица размещения кластеров exFAT.
-//!
-//! Таблица читается лениво, блоками по 1 МиБ (буферизованное чтение, ТЗ п.5),
-//! чтобы не загружать в память целиком FAT больших томов (для 128 ГиБ тома
-//! FAT занимает сотни мегабайт).
+//! Таблица размещения кластеров exFAT, читаемая лениво блоками.
 
 use crate::boot::BootSector;
 use crate::device::BlockDevice;
 use crate::error::{IoError, IoResult};
 
-/// Каноническое значение конца цепочки (End of Chain).
-///
-/// Спецификация exFAT: `0xFFFFFFF8 … 0xFFFFFFFF` — конец цепочки,
-/// `0xFFFFFFF7` — повреждённый кластер; цепочку обрывает любое значение
-/// `>= FAT_BAD` (см. [`FAT_BAD`]).
+/// Значение конца цепочки (EOC).
 pub const FAT_EOC: u32 = 0xFFFF_FFFF;
-/// Помеченный как повреждённый кластер (`0xFFFFFFF7`).
-///
-/// Любое значение `>= FAT_BAD` (включая EOC) не может быть номером
-/// следующего кластера и обрывает цепочку.
+/// Маркер повреждённого кластера.
 pub const FAT_BAD: u32 = 0xFFFF_FFF7;
-/// Размер окна чтения (ТЗ: 64 КБ – 1 МБ за вызов).
+/// Размер окна чтения.
 const WINDOW_SIZE: usize = 1024 * 1024;
 
 /// Ленивая таблица FAT.
@@ -47,8 +36,7 @@ impl FatTable {
             )));
         }
         let entry_count = (length / 4) as u32;
-        // Кластеры нумеруются с 2: проверка cluster_count + 2 в u64,
-        // чтобы безумная геометрия с диска не переполняла u32 (P1-7).
+        // Проверка cluster_count + 2 в u64 на переполнение.
         if u64::from(boot.cluster_count) + 2 > u64::from(entry_count) {
             return Err(IoError::InvalidParameter(format!(
                 "FAT has {} entries but {} clusters",
@@ -77,8 +65,7 @@ impl FatTable {
             return Ok(()); // уже в окне
         }
 
-        // Окно выравнивается вниз до границы WINDOW_SIZE (кратна 512 — это
-        // не нарушает требования выравнивания unbuffered I/O).
+        // Окно выравнивается вниз до границы WINDOW_SIZE.
         let start = abs_offset - (abs_offset % WINDOW_SIZE as u64);
         let mut size = WINDOW_SIZE as u64;
         if start + size > self.offset + self.length {
@@ -107,12 +94,7 @@ impl FatTable {
         Ok(())
     }
 
-    /// Следующий кластер в цепочке. `None` — конец цепочки (EOC),
-    /// повреждённый кластер либо номер вне диапазона.
-    ///
-    /// Любое значение `>= FAT_BAD` (`0xFFFFFFF7` bad, `0xFFFFFFF8 …`
-    /// `0xFFFFFFFF` EOC) обрывает цепочку; значения `0` (свободен) и `1`
-    /// (недопустимы) тоже не дают продолжения.
+    /// Возвращает следующий кластер в цепочке, `None` — конец цепочки.
     pub fn next(
         &mut self,
         device: &mut dyn BlockDevice,
@@ -120,19 +102,16 @@ impl FatTable {
     ) -> IoResult<Option<u32>> {
         let value = self.entry_value(device, cluster)?;
         match value {
-            // 0 — свободен, 1 — недопустим: цепочка не продолжается.
+            // 0 — свободен, 1 — недопустим.
             Some(v) if v < 2 => Ok(None),
-            // bad (0xFFFFFFF7) и выше, включая EOC, — тоже обрыв.
+            // bad и выше — тоже обрыв.
             Some(v) if v >= FAT_BAD => Ok(None),
             Some(v) => Ok(Some(v)),
             None => Ok(None),
         }
     }
 
-    /// Сырое 32-битное значение записи FAT для кластера.
-    ///
-    /// `0` — кластер свободен, `>= FAT_BAD` — обрывает цепочку (bad/EOC).
-    /// `None` — номер кластера вне диапазона FAT.
+    /// Возвращает сырое 32-битное значение записи FAT.
     pub fn entry_value(
         &mut self,
         device: &mut dyn BlockDevice,
@@ -156,9 +135,7 @@ impl FatTable {
         }
     }
 
-    /// Развернуть цепочку кластеров от `start` (не больше `limit` звеньев).
-    ///
-    /// Циклы в повреждённой FAT обрываются по `limit` — без паник.
+    /// Разворачивает цепочку кластеров от `start` не длиннее `limit`.
     pub fn chain(
         &mut self,
         device: &mut dyn BlockDevice,
@@ -214,8 +191,7 @@ mod tests {
         }
     }
 
-    /// Валидная геометрия для тестов: FAT на секторе 24, длиной 1 сектор
-    /// (512 байт = 128 записей), 10 кластеров.
+    /// Валидная геометрия для тестов.
     fn test_boot(cluster_count: u32) -> BootSector {
         BootSector {
             partition_offset: 0,
@@ -246,8 +222,7 @@ mod tests {
         MemDevice { data }
     }
 
-    /// P1-7: значения конца цепочки и повреждённого кластера по
-    /// спецификации exFAT (32-битные записи, без маски 28 бит).
+    /// Значения конца цепочки и повреждённого кластера по спецификации.
     #[test]
     fn eoc_and_bad_constants() {
         const { assert!(FAT_EOC > FAT_BAD) };
@@ -255,7 +230,7 @@ mod tests {
         assert_eq!(FAT_BAD, 0xFFFF_FFF7);
     }
 
-    /// P1-7: записи FAT — 32-битные, маска `0x0FFF_FFFF` не применяется.
+    /// Записи FAT — 32-битные, маска не применяется.
     #[test]
     fn entry_values_are_raw_32_bit() {
         let mut fat = FatTable::new(&test_boot(10)).expect("FAT");
@@ -273,8 +248,7 @@ mod tests {
         );
     }
 
-    /// P1-7: любое значение от `0xFFFF_FFF7` (bad) обрывает цепочку,
-    /// значения ниже — нет.
+    /// Значения от `0xFFFF_FFF7` обрывают цепочку, ниже — нет.
     #[test]
     fn values_from_bad_cluster_break_chain() {
         let mut fat = FatTable::new(&test_boot(10)).expect("FAT");
@@ -295,8 +269,7 @@ mod tests {
         );
     }
 
-    /// P1-7: проверка `cluster_count + 2` не переполняется даже на
-    /// безумной геометрии с диска — возвращается ошибка, а не паника.
+    /// Проверка `cluster_count + 2` на переполнение.
     #[test]
     fn new_rejects_huge_cluster_count_without_overflow() {
         let result = FatTable::new(&test_boot(u32::MAX));

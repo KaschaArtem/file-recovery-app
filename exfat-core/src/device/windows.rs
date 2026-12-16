@@ -1,13 +1,4 @@
-//! Реализация `BlockDevice` для сырых томов и физических дисков Windows.
-//!
-//! Открытие выполняется строго на чтение (`GENERIC_READ`), с разрешением
-//! совместного доступа на запись (`FILE_SHARE_WRITE`), чтобы антивирус/система
-//! могли работать с носителем, но сама программа записать ничего не может —
-//! методов записи в `BlockDevice` нет по определению.
-//!
-//! Используется unbuffered I/O (`FILE_FLAG_NO_BUFFERING`), поэтому все читаемые
-//! блоки выравниваются по размеру сектора, а данные проходят через внутренний
-//! выровненный буфер.
+//! Реализация `BlockDevice` для сырых томов и дисков Windows (чтение, unbuffered I/O).
 
 use std::alloc::{alloc, dealloc, Layout};
 use std::ffi::c_void;
@@ -36,8 +27,7 @@ struct AlignedBuf {
     align: usize,
 }
 
-// Буфер владеет голым указателем; перемещение между потоками безопасно,
-// потому что он не разделяется (никакого aliasing).
+// SAFETY: буфер не разделяется между потоками, поэтому перемещение безопасно.
 unsafe impl Send for AlignedBuf {}
 
 impl AlignedBuf {
@@ -113,9 +103,7 @@ impl WindowsVolumeDevice {
 
         let (sector_size, total_size) = query_geometry(handle);
 
-        // Буфер кратен размеру сектора и выровнен по нему (требование
-        // unbuffered I/O); для томов > 128 ГиБ чанк увеличивается
-        // (см. `chunk_size_for`), ТЗ: 64 КБ – 1 МБ за вызов ReadFile.
+        // Размер буфера кратен и выровнен по размеру сектора для unbuffered I/O.
         let align = sector_size.max(512) as usize;
         let mut len = chunk_size_for(total_size);
         if !len.is_multiple_of(align) {
@@ -132,13 +120,9 @@ impl WindowsVolumeDevice {
         })
     }
 
-    /// Фактическое чтение из Win32 с предварительным перемещением указателя.
-    ///
-    /// `offset` и длина всегда кратны размеру сектора (гарантируется
-    /// [`Self::read_at`]), буфер выровнен — это соответствует требованиям
-    /// `FILE_FLAG_NO_BUFFERING`.
+    /// Читает из Win32 после перемещения указателя.
     fn read_aligned(&mut self, offset: u64, len: usize) -> IoResult<usize> {
-        // SAFETY: handle валиден (иначе мы бы не создали устройство).
+        // SAFETY: handle валиден.
         let moved = unsafe {
             SetFilePointerEx(
                 self.handle,
@@ -156,7 +140,7 @@ impl WindowsVolumeDevice {
 
         let buf = self.scratch.as_mut_slice();
         let mut read: u32 = 0;
-        // SAFETY: buf.len() >= len (гарантируется вызывающим кодом), handle валиден.
+        // SAFETY: buf.len() >= len, handle валиден.
         let ok = unsafe {
             ReadFile(
                 self.handle,
@@ -168,8 +152,7 @@ impl WindowsVolumeDevice {
         };
         if ok == 0 {
             let code = unsafe { GetLastError() };
-            // Частичное чтение у конца устройства: Win32 возвращает ошибку,
-            // но заполняет счётчик — считаем его успехом.
+            // Частичное чтение у конца устройства считается успехом.
             if read == 0 {
                 return Err(IoError::ReadFailed {
                     offset,
@@ -199,8 +182,7 @@ impl BlockDevice for WindowsVolumeDevice {
             let block_start = abs - (abs % sector);
             let skip = (abs - block_start) as usize;
 
-            // Хотим прочитать skip + остаток, но не больше буфера и не дальше
-            // конца устройства; размер кратен сектору.
+            // Ограничиваем запрос размером буфера и концом устройства.
             let mut want = skip + (buf.len() - done);
             if want > self.scratch.len() {
                 want = self.scratch.len();
@@ -263,13 +245,10 @@ impl Drop for WindowsVolumeDevice {
     }
 }
 
-// SAFETY: HANDLE владеет исключительно этот экземпляр (никакого разделения
-// между потоками); устройство только перемещается между потоками и
-// закрывается в Drop. Это соответствует контракту `BlockDevice: Send`.
+// SAFETY: HANDLE принадлежит только этому экземпляру.
 unsafe impl Send for WindowsVolumeDevice {}
 
-/// Запрос геометрии и длины устройства. При ошибке — значения по умолчанию
-/// (512 байт / неизвестная длина), чтобы не падать на нестандартных устройствах.
+/// Запрашивает геометрию и длину устройства, при ошибке — значения по умолчанию.
 fn query_geometry(handle: HANDLE) -> (u32, u64) {
     let mut sector_size: u32 = 512;
     let mut total_size: u64 = 0;
@@ -308,8 +287,7 @@ fn query_geometry(handle: HANDLE) -> (u32, u64) {
         }
     }
 
-    // Защита от мусора: размер сектора обязан быть степенью двойки в разумных
-    // пределах (512 … 4096).
+    // Сектор — степень двойки в диапазоне 512…4096.
     if !sector_size.is_power_of_two() || !(512..=4096).contains(&sector_size) {
         sector_size = 512;
     }
@@ -334,28 +312,14 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Буфер ответа `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` (до 16 экстентов).
-///
-/// Раскладка совпадает с Win32 `VOLUME_DISK_EXTENTS`: `u32` счётчик, затем
-/// выравнивание по 8 байт и массив `DISK_EXTENT`.
+/// Буфер ответа `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` с раскладкой Win32 `VOLUME_DISK_EXTENTS`.
 #[repr(C)]
 struct VolumeDiskExtents {
     number_of_disk_extents: u32,
     extents: [DISK_EXTENT; 16],
 }
 
-/// Номера физических дисков, на которых размещён том (`\\.\C:` → `[0]`).
-///
-/// Один и тот же носитель виден в системе дважды — и как логический том, и как
-/// `\\.\PhysicalDriveN`. Этот запрос даёт связь «том → диск» и позволяет
-/// убрать дубликат из списка (см. [`crate::scan::scan_system`]).
-///
-/// Возвращает пустой вектор, если том не привязан к физическим дискам
-/// (сетевой/виртуальный диск) либо запрос не поддерживается или запрещён —
-/// в этом случае дедупликация просто не применяется.
-///
-/// Открытие строго на чтение (`GENERIC_READ`), без флагов unbuffered I/O:
-/// IOCTL не требует выравнивания буфера.
+/// Возвращает номера дисков тома; пусто, если запрос не поддерживается.
 pub fn volume_disk_numbers(path: &str) -> Vec<u32> {
     let wide = to_wide(path);
     // SAFETY: wide-строка завершена нулём, остальные параметры безопасны.
@@ -374,10 +338,10 @@ pub fn volume_disk_numbers(path: &str) -> Vec<u32> {
         return Vec::new();
     }
 
-    // SAFETY: handle валиден; буфер больше штатного `VOLUME_DISK_EXTENTS`.
+    // SAFETY: handle валиден, буфер больше штатного `VOLUME_DISK_EXTENTS`.
     let mut buffer = unsafe { zeroed::<VolumeDiskExtents>() };
     let mut returned: u32 = 0;
-    // SAFETY: параметры выше; `returned` заполняется системой.
+    // SAFETY: параметры выше, `returned` заполняется системой.
     let ok = unsafe {
         DeviceIoControl(
             handle,

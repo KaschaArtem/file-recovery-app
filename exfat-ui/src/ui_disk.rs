@@ -50,8 +50,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 });
             }
             if ui.button("Open disk image…").clicked() {
-                // Нативный модальный диалог (comdlg32): выбранный файл
-                // открывается сразу — промежуточной рамки ввода пути нет.
+                // Нативный диалог выбора файла-образа.
                 if let Some(path) = crate::file_dialog::open_image(app.native_hwnd) {
                     app.notice = None;
                     app.start_scan(path, DeviceKind::Image);
@@ -68,15 +67,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
         ui.add_space(4.0);
 
-        // Двойной клик по строке открывает носитель; действие откладывается,
-        // потому что `start_scan` меняет экран внутри замыкания списка.
+        // Двойной клик по строке открывает носитель.
         let mut open_request: Option<usize> = None;
 
-        // ScrollArea с auto_shrink([false,false]) занимал всю высоту панели
-        // (egui, scroll_area.rs: advance_cursor_after_rect), и всё, что ниже
-        // списка, — кнопка «Открыть», рамка открытия образа, совет — уходило
-        // за нижний край окна. Ограничиваем высоту списка, оставляя место
-        // блокам под ним; при коротком списке он сжимается до содержимого.
+        // Высота списка ограничена, чтобы блоки ниже оставались видимыми.
         const BELOW_LIST: f32 = 290.0;
         let list_height = (ui.available_height() - BELOW_LIST).max(120.0);
 
@@ -100,10 +94,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         for (i, device) in app.devices.iter().enumerate() {
                             let selected = app.selected_device == Some(i);
 
-                            // Подсветка применяется ко всей строке, чтобы выбор
-                            // был виден, а не только в первой колонке.
-                            // «■»/«☐» вместо «●»/«○»: круглых маркеров нет
-                            // в шрифтовом наборе egui — они рисуются квадратом.
+                            // Метка строки: «■»/«☐» вместо круглых маркеров, которых нет в шрифте egui.
                             if ui
                                 .selectable_label(selected, if selected { "■" } else { "☐" })
                                 .clicked()
@@ -130,8 +121,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             }
 
                             let status = if device.is_exfat {
-                                // «✔» вместо «✓»: U+2713 отсутствует в
-                                // шрифтовом наборе egui и рисуется квадратом.
+                                // «✔» вместо «✓»: такого глифа нет в шрифтовом наборе egui.
                                 egui::RichText::new("exFAT ✔").color(egui::Color32::LIGHT_GREEN)
                             } else {
                                 egui::RichText::new("not exFAT").weak()
@@ -146,11 +136,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
         ui.add_space(10.0);
 
-        // --- Открытие выбранного носителя (основное действие экрана) ---
-        //
-        // Кнопка неактивна, пока выбор «неправильный»: строка не выбрана
-        // либо выбран носитель не exFAT (такой том открыть всё равно нельзя —
-        // без разобранного VBR `Volume::open` завершится ошибкой).
+        // Кнопка открытия выбранного носителя: неактивна без выбранной exFAT-строки.
         let target = scan_target(app);
         let (label, enabled, reason) = match &target {
             Some((path, _, true)) => (format!("Open {path}"), true, String::new()),
@@ -180,10 +166,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             ui.weak(reason.as_str());
         }
 
-        // Галочка карвинга: без неё сканирование только читает дерево
-        // файлов, сигнатуры в свободном пространстве не ищутся. Флаг
-        // читается в start_scan — им же открываются двойной клик и
-        // «Open disk image…».
+        // Флажок карвинга, передаётся в `start_scan`.
         ui.add_space(6.0);
         ui.checkbox(
             &mut app.carve,
@@ -205,10 +188,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     });
 }
 
-/// Путь, тип и признак exFAT носителя, который откроет основная кнопка.
-///
-/// `None`, пока строка не выбрана или индекс указывает за пределы списка
-/// (например, после «Обновить», когда список очищается).
+/// Путь, тип и признак exFAT выбранного носителя; `None`, если строка не выбрана.
 fn scan_target(app: &App) -> Option<(String, DeviceKind, bool)> {
     app.selected_device
         .and_then(|i| app.devices.get(i))
@@ -241,7 +221,7 @@ mod tests {
             device(r"\\.\PhysicalDrive1", DeviceKind::PhysicalDrive, true),
         ];
 
-        // Ничего не выбрано — открывать нечего, кнопка неактивна.
+        // Ничего не выбрано.
         app.selected_device = None;
         assert!(scan_target(&app).is_none());
 
@@ -270,8 +250,7 @@ mod tests {
     fn disk_screen_shows_selection_headless() {
         let ctx = egui::Context::default();
         let mut app = App::new_headless();
-        // Отключаем реальное перечисление носителей: список у нас свой,
-        // иначе фоновый `scan_system` затёр бы подставленные данные.
+        // Отключаем реальное перечисление носителей.
         app.devices_rx = None;
         app.devices = vec![device(r"\\.\D:", DeviceKind::LogicalVolume, true)];
         app.selected_device = Some(0);
